@@ -1,0 +1,7 @@
+# Synthetic network namespace only. Never install in /etc/network.
+auto underlay0
+iface underlay0 inet manual
+    up ip address replace 192.0.2.1/32 dev underlay0
+    up ip route replace 192.0.2.2/32 dev underlay0 src 192.0.2.1
+    down ip route del 192.0.2.2/32 dev underlay0
+    down ip address del 192.0.2.1/32 dev underlay0
