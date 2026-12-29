@@ -6,74 +6,73 @@
 <p align="center"><strong>Stay connected with IranMonitor</strong><br>
 Explore our projects and services at <a href="https://iranmonitor.net">iranmonitor.net</a>, and join <a href="https://t.me/IranMonitorNet">@IranMonitorNet on Telegram</a> for project news, release announcements, and updates.</p>
 
-<p align="center"><img src="src/ui/brand/imonitor-mark.svg" alt="iMonitor eye logo" width="96"></p>
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="src/ui/brand/imonitor-wordmark.svg">
+    <img src="src/ui/brand/imonitor-wordmark-light.svg" alt="iMonitor" width="246">
+  </picture>
+</p>
 
-# iMonitor 2.1.0
+# iMonitor 2.2.0
 
-**Unreleased ESP reliability update**
+**Release candidate.** This branch contains the 2.2.0 upgrade. Use a disposable Linux environment for evaluation until matching release assets and deployment checks are approved.
 
-The [ESP watchdog](docs/esp-watchdog.md) checks host prerequisites and repairs missing components of managed tunnels. It preserves matching security associations, limits retries and supports read-only monitoring. See the guide for the Persian and English controls, Linux tests and rollback steps.
+Monitor service availability, inspect host resources and manage point-to-point tunnels from one node. The English and Persian panel supports right-to-left layouts, light and dark themes, keyboard search, a collapsible sidebar and the new [iMonitor identity](docs/brand.md). Existing custom branding remains available.
 
-**Monitor your services, connect Linux servers, and diagnose the network from one web panel.**
-
-iMonitor combines uptime checks, a public status page, tunnel creation, native tunnel speed tests, alerts, backups, and Linux network controls. Monitoring and Tunnels have separate workspaces, with a three-step tunnel wizard and a replayable first-login tutorial. The interface supports English and Persian, including RTL layouts, frosted glass, subtle grain, bundled IBM Plex Sans/Vazirmatn fonts, and an SVG eye logo.
+The candidate adds a five-step [tunnel wizard](docs/tunnel-wizard.md), five [encrypted Linux overlays](docs/overlay-acceptance.md), [ESP recovery safeguards](docs/esp-watchdog.md), [authenticated live updates](docs/realtime.md) and a [versioned API](docs/api.md). Each node manages its own end of a tunnel. Registering a peer for monitoring does not install a remote agent or grant administrative access to it.
 
 All application features are free for personal and commercial use, without activation keys, paid tiers, or a monitor-count license limit. The official source is available for inspection and unmodified builds. Modification and redistribution require permission under the [use license](LICENSE).
 
-[Install](#install-or-upgrade) · [Features](#what-you-can-do) · [Create a tunnel](#create-your-first-tunnel) · [Tunnel reference](#tunnel-modes-and-use-cases) · [Packet settings](#packet-settings-and-mtu) · [Troubleshooting](#diagnose-a-problem)
+[Install](#install-or-upgrade) · [Features](#what-you-can-do) · [Create a tunnel](#create-your-first-tunnel) · [Protocol guide](#tunnel-modes-and-use-cases) · [Speed tests](#built-in-tunnel-speed-tests) · [API](#api-and-live-events) · [Troubleshooting](#diagnose-a-problem)
 
 ## Install or upgrade
 
-Run this on an **x86-64 GNU/Linux server with glibc 2.31 or later**, using systemd or OpenRC:
+Read the [installer and rollback guide](docs/installer-upgrade.md) before changing a node. The prebuilt package targets **x86-64 GNU/Linux with glibc 2.31 or later**, using systemd or OpenRC. ARM and Alpine/musl need native builds. For a disposable evaluation of this branch, [build from source](#build-and-run-from-source). GitHub’s `latest` URL may still install a previous version.
 
-```sh
-curl -fsSL https://github.com/iranmonitor/imonitor/releases/latest/download/install.sh | sudo bash
-```
+1. Rehearse on a disposable copy. Back up the database, full runtime (including `monitor_state.json`), existing executables, helper files, service unit and overrides. Securely copy external peer credentials under `/etc/imonitor/peers` separately.
+2. **Before upgrading outgoing SSH tunnels**, verify each server host key through an independent trusted channel and install it in the service account’s trusted hosts. [SSH and WireGuard upgrade checks](docs/tunnel-profiles.md#ssh-and-wireguard-upgrade-checks) describe the accepted formats. Unknown and changed SSH keys stop setup.
+3. Review the active service name, dependencies and listener. The installer supports 2.1.0, packaged 1.2.2 and the original `iranmonitor-node` layout. Schedule downtime for backup and restart. Stop duplicate instances before proceeding.
+4. After publication, follow the [version-pinned download and manifest verification steps](docs/installer-upgrade.md#run-the-installer). Use the matching `v2.2.0` installer. Select optional packages with `IMONITOR_PROTOCOLS` as described in that guide.
+5. Verify sign-in, saved checks, ESP management choices, history and application traffic in both directions before retiring the backup. Existing installs retain their paths, listener, service settings and accounts. For rollback, restore the paired backup of the runtime, database and executables together.
 
-The same command installs a fresh node or upgrades a detected paid/licensed installation, including the packaged 1.2.2 and original `iranmonitor-node` layouts. It verifies the downloaded release, backs up an existing installation before replacement, preserves its database, accounts, history, runtime files and service settings, and restarts the detected service. An upgrade keeps your existing admin credentials and removes application licensing credentials when the database opens.
-
-A fresh installation uses:
+A fresh packaged installation uses these defaults.
 
 | Item | Default |
 | --- | --- |
-| Panel address | `http://SERVER_IP:6060/admin` |
-| Public status page | `http://SERVER_IP:6060/` |
+| Panel address | `http://127.0.0.1:6060/admin/login` |
+| Public status page | `http://127.0.0.1:6060/` on the node |
 | Service | `imonitor` |
 | Application | `/opt/imonitor/bin/imonitor` |
 | Runtime directory | `/opt/imonitor/runtime` |
 | Database | `/opt/imonitor/runtime/iranmonitor.db` |
-| Admin password | Generated and printed during initialization |
+| Generated admin password | Root-only `/opt/imonitor/initial-password` |
 
-Save the generated password, sign in, and use the local `imonitor` management menu to change credentials or the panel port. Existing installations retain their detected paths and listener. On a fresh systemd installation:
+Use SSH local forwarding or a trusted HTTPS reverse proxy for remote access. Read the generated password privately, sign in, change it and remove the initial password file. An interactively entered installer password avoids creating that file. The local `sudo imonitor` menu manages the account and listener.
+
+Check the detected service on systemd with the following commands.
 
 ```sh
 sudo systemctl status imonitor
 sudo journalctl -u imonitor -n 100 --no-pager
-sudo systemctl restart imonitor
+sudo systemctl is-enabled imonitor
 ```
 
-On OpenRC, use `sudo rc-service imonitor status` or `restart`. Use the service name reported by the installer when upgrading a legacy node.
+On OpenRC use `sudo rc-service imonitor status` and `rc-update show`. Substitute the service name reported by the installer for legacy nodes.
 
-For a panel behind an HTTPS reverse proxy, you can initialize its listener on loopback:
-
-```sh
-curl -fsSL https://github.com/iranmonitor/imonitor/releases/latest/download/install.sh |
-  sudo env IMONITOR_LISTEN_ADDR=127.0.0.1:6060 bash
-```
-
-Panel Settings provides an Nginx TLS configuration snippet; HTTPS termination runs in the reverse proxy. See the [installer guide](docs/installer-upgrade.md) for optional initial settings, backups and rollback. ARM and Alpine/musl require a native source build. The website download mirrors are awaiting deployment; use GitHub for the current release.
+Panel Settings includes a sample Nginx configuration for TLS termination. Forward the original host and scheme as well as WebSocket upgrade headers. Restrict access to the admin panel and API. Publish only the intended status and asset paths for anonymous users. See [reverse proxy requirements](docs/realtime.md).
 
 ## What you can do
 
 | Workspace or feature | What it provides | How to use it |
 | --- | --- | --- |
-| **Overview** | Current service states, latency, recent activity and host CPU/RAM/swap/disk/load/network metrics | Start here to find failing checks and open their details. |
+| **Overview** | Current check and tunnel states, host resource history, incident summaries and topology | Choose a time range and inspect an affected resource. Unavailable measurements stay unknown. |
+| **Servers** | Local node and enrolled remote endpoints | Register an enabled ICMP or TCP monitor with a literal IP. A remote monitor can show reachability but cannot report remote CPU or memory. |
 | **Monitoring** | Service checks with individual intervals, timeouts, address-family selection and public visibility | Add a monitor, choose its check type and expected result, then save. |
 | **Monitor Folders** | Group related checks by project, location or service | Create folders and assign monitors for a clearer panel and status page. |
 | **Public status page** | Share selected services and their recent status/latency history | Mark only the intended checks public. Customize the title, subtitle and branding in Panel Settings. |
 | **Analytics and exports** | Per-monitor status and latency history, sample-based availability, and CSV/PDF/XLSX exports | Open Analytics, choose a preset/custom date range, zoom the chart, and inspect sample counts and average/maximum latency. XLSX generation requires `zip`. |
-| **Tunnels** | Managed tunnel interfaces, existing-interface monitoring, endpoint settings and peer instructions | Choose Gaming, Secure or Custom, mirror the settings on the other server, then run diagnostics. |
-| **Tunnel diagnostics** | Interface state, RX/TX counters, inner-peer ping and authenticated upload/download measurements | Check the interface and ping first; run the speed test when both peers are ready. |
+| **Tunnels** | Guided deployment, existing-interface monitoring, redacted templates, duplicate and bulk controls | Choose endpoints and protocol, review profiles, validate and save each end separately. |
+| **Speed tests** | Interface-bound diagnostics, direct comparison, transfer history and JSON export | Verify an enabled peer, choose the path and bandwidth cap, then start or cancel a job. |
 | **Notifications** | Telegram failure/recovery alerts, consecutive-failure threshold, multiple allowed chat IDs and bot status commands | Save a bot token/chat IDs, send a test message, and set the failure threshold. Optional SOCKS5 settings help the bot reach Telegram. |
 | **Server Health** | Host resource information and externally observed reachability | Open the page for host/hardware, package-update summaries and the automatically requested public-target country map. Remote results come from Check-Host probes. |
 | **Backups** | Scheduled or manual file archives to FTP, SFTP or S3, with retention | Add a destination, select source paths and an archive format, set the schedule, then use Run Now to verify it. |
@@ -81,9 +80,12 @@ Panel Settings provides an Nginx TLS configuration snippet; HTTPS termination ru
 | **Source IP** | IPv4/IPv6 connection-tracked SNAT and an explicit IPv4 paired-rewrite mode | Select mode, interface, destination and an assigned source address; save, then Apply the rules. |
 | **Port Forwarding** | Managed TCP/UDP forwarding rules | Set protocol/family, listening port, destination address/port and interface/source restrictions; save, then Apply. |
 | **Ports / Sockets** | Socket visibility and controls for ports in use | Inspect listeners/connections; start, stop or restart mapped systemd services, or stop a direct process. Controls for iMonitor itself are disabled. |
-| **Panel Settings** | Language, appearance, logo/favicon, contact details and access settings; displayed public/admin URLs and a reverse-proxy snippet | Customize the exposed settings and save; use the Logo/Favicon Upload controls or a direct image URL. Managed uploads are stored under `runtime/branding`. Use the displayed addresses/TLS snippet for deployment. |
+| **API reference** | Searchable endpoints, copyable requests, permissions, OpenAPI download and scoped tokens | Open `/admin/api`. Live requests use the current admin session. |
+| **Panel Settings** | Language, appearance, logo and favicon, contacts, account and reverse proxy details | Upload branding under `runtime/branding` or use an approved image URL. Review which fields appear on the public page. |
 | **Getting Started** | Permanent setup guides and a replayable spotlight tutorial | Open the guide or restart the tour at any time. |
 | **Local CLI** | Panel port/credentials, service management and update controls | Run `sudo imonitor` on the server. |
+
+Use **Ctrl+K** or **⌘K** to search the workspace. Monitoring and tunnel lists support sorting, filtering and column preferences. Review the selection before applying a bulk change.
 
 ### Monitoring check types
 
@@ -110,10 +112,13 @@ Share-link imports accept `vmess://`, `vless://`, `trojan://`, `ss://` and WireG
 
 You need **two compatible Linux peers**, their reachable outer addresses, an available inner subnet, and firewall access for the chosen carrier. Kernel modes also need the matching kernel modules; userspace carriers need their listed tools.
 
-1. Open **Tunnels**, give the connection a name, and select a profile.
-2. Enter this server's local outer address, the other server's outer address, and the inner address pair.
-3. Set the protocol-specific keys, ports or identifiers. Choose an MTU, copy the generated peer instructions, and configure the other server.
-4. Save both sides. Check their interfaces and inner-peer pings before testing throughput or routing application traffic.
+1. **Endpoints** — Open **Tunnels**. Choose Quick setup or Advanced, give the connection a name and select a registered peer or enter its address. Select observation for interfaces managed outside iMonitor.
+2. **Protocol** — Compare local prerequisites with the other host. Quick setup starts with WireGuard. Verify remote capabilities, firewall rules and credentials independently.
+3. **Configure** — Confirm the suggested subnet is unused at both ends, check local and remote ports, and supply the required credentials. A free port check does not reserve the port.
+4. **Profiles** — Review the effective packet, monitoring and security settings. Choose **Save disabled** to stage each end before activation.
+5. **Review** — Validate the draft, inspect local route evidence and configure the peer using the mirrored instructions. Exchange any shared secret over a separate secure channel. Enable both ends, wait for a fresh check and use **Test path** to verify the inner peer.
+
+The [wizard guide](docs/tunnel-wizard.md) covers editing, duplication and JSON templates. Templates omit credentials but retain topology details. Keep them private. When editing, leave credential fields empty to preserve stored values. Use the explicit removal control to disable an existing speed-test key.
 
 | Example field | Server A | Server B |
 | --- | --- | --- |
@@ -130,13 +135,20 @@ Ports, VNI, GRE keys and shared secrets must agree with the peer. L2TP local/pee
 
 ### Profiles
 
-| Profile | Default choice | Use it for |
-| --- | --- | --- |
-| **Gaming** | IPv4 IPIP inside kernel GUE/UDP, port `5555`, MTU `1400`, TTL `64`, traffic class `0` | Carrying IPv4 traffic, including UDP games, without wrapping it in a TCP carrier. It is unencrypted; real latency/loss still depend on the path. |
-| **Secure** | WireGuard over UDP; manual ESP is an alternative | Encrypted server-to-server traffic. WireGuard manages session keys automatically; manual ESP needs coordinated keys and rotation. |
-| **Custom** | Your selected supported mode and settings | Matching an existing peer, building an Ethernet overlay, choosing a particular firewall carrier, or tuning packet settings. |
+Quick setup starts with Balanced performance and Standard security where supported. Advanced mode starts with Custom settings. Read the [profile matrix](docs/tunnel-profiles.md) for exact MTU, lane, timeout, cadence and credential rules.
 
-Profiles are configuration presets, not extra proprietary protocols. Creating a tunnel connects the configured endpoints; routing additional LANs or Internet traffic through it requires matching routes, forwarding and any deliberate NAT rules.
+| Choice | Effect |
+| --- | --- |
+| **Balanced** | Moderate packet size, one lane where supported and a 60-second check interval. |
+| **Low latency** | Smaller packets and more frequent checks. |
+| **High throughput** | Larger packet budget and four lanes on native TCP or ICMP TUN. Extra lanes may reorder traffic. |
+| **Low resource** | One lane and less frequent checks, with slower outage detection. |
+| **High stability** | Smaller MTU and longer timeout for variable paths. |
+| **Custom** | Keeps explicit settings and existing adapter validation. Use for externally managed interfaces. |
+
+Security options depend on the selected protocol. **Standard** requires an authenticated encrypted transport. **Enhanced** adds address, interface and credential restrictions. **Strict** adds port and peer restrictions on supported protocols. **Custom** leaves protocol checks in effect. An unencrypted carrier needs a trusted underlay or separate encryption.
+
+Profiles apply the settings at save time. They cannot establish the path MTU or promise a performance improvement. Routing additional LANs requires deliberate routing, forwarding and firewall policy on both nodes.
 
 ## Tunnel modes and use cases
 
@@ -148,7 +160,7 @@ Profiles are configuration presets, not extra proprietary protocols. Creating a 
 | **GRETAP** | Outer IP → GRE → Ethernet frame; IP protocol `47` | A point-to-point Ethernet link for bridging or layer-2 workloads | No encryption. Supports IPv4/IPv6 outer peers and an optional GRE key. |
 | **IPv4 IP-in-IP / IPIP** | Outer IP → IPv4 packet; IP protocol `4` | A simple routed IPv4 link with small header overhead | No encryption. These two panel selections use the same IPIP backend; outer IPv4/IPv6 variants are selected by the endpoints. |
 | **IPv6 encapsulation / SIT** | Outer IP → IPv6 packet; IP protocol `41` | Connecting IPv6 networks over an IPv4 path, or the matching IPv6-outer variant | No encryption. Use IPv6 addresses inside this tunnel. |
-| **ENCAP / GUE** | IPv4 → UDP → GUE → IPv4 packet; UDP `5555` | Kernel UDP encapsulation, including the Gaming preset | No encryption. Managed creation uses IPv4 outer and inner packets. |
+| **ENCAP / GUE** | IPv4 → UDP → GUE → IPv4 packet, UDP `5555` | Kernel UDP encapsulation for IPv4 traffic | No encryption. Managed creation uses IPv4 inner and outer packets. |
 | **VXLAN** | IP → UDP → VXLAN → Ethernet frame; UDP `4789` | Ethernet overlays between two peers, identified by a VNI | No encryption. Managed fixed unicast peer; VNI defaults to `42`. |
 | **GENEVE** | IP → UDP → GENEVE → Ethernet frame; UDP `6081` | An Ethernet overlay with GENEVE-capable peers | No encryption. Matching VNI/port; local source follows the host route. |
 | **L2TPv3 over UDP** | IP → UDP → L2TPv3 → Ethernet frame; UDP `1701` | Point-to-point Ethernet pseudowires with matched session IDs | No encryption. This is not a PPP/L2TP remote-access VPN server. |
@@ -158,7 +170,12 @@ Profiles are configuration presets, not extra proprietary protocols. Creating a 
 | **TUN / UDP** | IP → UDP → inner IP, using `socat` | A userspace UDP carrier when a kernel encapsulation is unsuitable | No transport encryption. Peer transport ports default within `55000–55899`; local ports within `56000–56899`. Copy the actual peer settings or select explicit matching ports. |
 | **TUN / TCP** | IP → TCP stream → framed inner IP | A userspace tunnel on a reachable TCP port | No transport encryption. Transport port defaults within `55000–55899`. TCP retransmissions can delay inner traffic; one to eight lanes are supported. |
 | **TUN / ICMP** | IPv4 → ICMP → `ptunnel-ng` relay → framed inner IP | A compatibility path where ICMP is available and the relay is appropriate | No encrypted transport. IPv4 outer peers; one to eight lanes; local TCP bridge ports are not public TCP tunnel ports. |
-| **SSH TUN** | IP → TCP → encrypted OpenSSH TUN channel; TCP `22` | Encrypted tunneling through an accessible SSH service | Requires SSH authentication, a usable TUN device and remote `PermitTunnel`. |
+| **SSH TUN** | TCP `22`, encrypted OpenSSH TUN channel | Point-to-point connectivity to an authorized SSH service | Requires a verified host key, SSH authentication, a usable TUN device and remote `PermitTunnel`. |
+| **[OpenVPN](docs/openvpn.md)** | UDP `1194` | Certificate-managed point-to-point links | Mutual TLS 1.3, dedicated CA and peer fingerprint. |
+| **[fastd](docs/fastd.md)** | UDP `10000` | Lightweight fixed peers | Pinned key and authenticated encryption. |
+| **[Nebula](docs/nebula.md)** | UDP `4242` | Certificate-bound overlay addresses | Dedicated CA and peer-specific firewall rules. |
+| **[tinc](docs/tinc.md)** | TCP and UDP `655` | Pinned subnet routing | Requires the 1.1 prerelease with SPTPS and Ed25519. Legacy 1.0 is rejected. |
+| **[Yggdrasil](docs/yggdrasil.md)** | TCP `9443` | Identity-derived inner IPv6 addresses | Pinned Yggdrasil identities over TLS. Requires an unused `200::/7` route. |
 | **Reverse SSH TUN** | The receiving end of the peer-initiated SSH TUN session | A receiver for the other host's SSH TUN initiator | Configure this host's SSH server separately; it does not launch a second reverse transport. |
 | **EtherIP** | IP → EtherIP → Ethernet frame; IP protocol `97` | Monitoring an interface created by an external EtherIP implementation | Managed creation is unavailable on standard Linux here. Use GRETAP/VXLAN/GENEVE for managed Ethernet links. |
 | **Saved BIP TUN profiles** | The existing TUN/UDP carrier | Compatibility with old saved configurations | A legacy UDP alias, not an independent wire protocol or new encapsulation. |
@@ -166,6 +183,10 @@ Profiles are configuration presets, not extra proprietary protocols. Creating a 
 Managed GRE/GRETAP, IPIP, IPv6 encapsulation, VXLAN/GENEVE, L2TPv3, ESP, WireGuard and TCP/UDP/SSH carriers accept matching IPv4 or IPv6 outer peers. Managed GUE and ICMP carriers use IPv4 outer peers only; EtherIP capabilities belong to the external implementation. IPIP carries IPv4 inside; SIT/IP6IP6 carries IPv6. Kernel support and peer configuration determine whether a particular variant can run. UDP carriers can be useful through networks that filter GRE/ESP, but UDP alone does not guarantee NAT traversal or firewall access.
 
 ### Protocol-specific setup
+
+**New Linux overlays.** OpenVPN, fastd, Nebula, tinc and Yggdrasil run as dedicated foreground processes for pairs of fixed IPv4 outer addresses. Use a private /30 for the first four. Yggdrasil uses key-derived inner IPv6 addresses and supports one pair per network namespace. Review [measured Linux results and package provenance](docs/overlay-acceptance.md) before selecting a build. The tested tinc branch is a prerelease and the tested fastd package came from Alpine edge testing. Qualify maintained packages for the deployment environment.
+
+Follow the selected protocol’s setup guide to provision a fresh pair offline. Install only the local bundle in `/etc/imonitor/peers/PROTOCOL/INTERFACE` with root-owned 0700 directories and 0600 files. The lower outer IPv4 address gets bundle `a`. Use the same dedicated interface name for both ends. The panel does not accept bundle uploads. Retire operator-managed credentials separately after deleting a tunnel.
 
 - **GRE / GRETAP:** use the same optional numeric GRE key on both sides. A key is an identifier, not a password or cipher.
 - **VXLAN / GENEVE:** match the VNI and destination port. The managed setup connects a fixed peer; it does not configure an EVPN control plane or an entire bridge topology for you.
@@ -183,14 +204,14 @@ Managed GRE/GRETAP, IPIP, IPv6 encapsulation, VXLAN/GENEVE, L2TPv3, ESP, WireGua
 
 - **ESP:** generate a random shared secret, select `aes_cbc_hmac_sha256` and `hkdf_sha256` on both peers, and match all endpoint settings. The app derives separate encryption/authentication keys for each direction. Existing live legacy AES-GCM states may be reused, but unsafe static-key creation/recreation is blocked; migrate both peers together or use externally managed IPsec.
 - **Native TUN:** match TCP/UDP/ICMP carrier, peer ports, MTU and supported lane count. TCP/UDP bind the configured local address; source-interface selections must match the route. ICMP uses the route-selected source and needs `ptunnel-ng`.
-- **SSH:** configure the receiving SSH server with `PermitTunnel yes` or a suitable point-to-point policy, permit the authenticating user to use TUN, and supply a private key or password. Password mode needs `sshpass`. Use the generated peer guide to match device/address settings. The current managed SSH helper disables host-key verification; its encryption does not establish verified server identity. Use a trusted path or an externally managed, host-key-verified SSH tunnel.
+- **SSH** — Configure the receiving server with a restrictive point-to-point `PermitTunnel` policy and a dedicated account. Verify its host key independently before adding it to `~/.ssh/known_hosts` for the service account or `/etc/ssh/ssh_known_hosts`. Use `[IP]:PORT` for nonstandard ports. A protected `IMONITOR_SSH_KNOWN_HOSTS` file overrides both defaults. The initiator checks host keys strictly. Use a dedicated client key or, where supported, `sshpass` for password authentication.
 
 ## Packet settings and MTU
 
 The **outer packet** travels between the servers' reachable addresses. The **inner packet** is the traffic carried by the tunnel. Encapsulation adds headers, so the inner MTU must leave room within the outer path MTU.
 
 ```text
-Gaming / GUE: outer IPv4 | UDP | GUE | inner IPv4 | TCP/UDP/etc. | application data
+GUE:         outer IPv4 | UDP | GUE | inner IPv4 | TCP/UDP/etc. | application data
 WireGuard:   outer IP   | UDP | WireGuard authenticated/encrypted inner IP
 VXLAN:       outer IP   | UDP | VXLAN | inner Ethernet | inner IP | application data
 ```
@@ -202,7 +223,7 @@ VXLAN:       outer IP   | UDP | VXLAN | inner Ethernet | inner IP | application 
 | **Traffic class / TOS** | `0–255` | Outer DSCP/ECN byte for the same kernel modes. Network equipment may remark or ignore it; it does not guarantee priority. |
 | **VNI** | `1–16777215`; default `42` | Shared 24-bit overlay identifier for VXLAN and GENEVE. |
 | **GRE key** | Decimal, hexadecimal or dotted IPv4-style numeric value | Optional shared identifier for GRE/GRETAP; it adds four header bytes. |
-| **Transport/listen ports** | `1–65535` | Peer/listener selection for UDP/TCP carriers, L2TP, WireGuard and SSH. The speed-test port is a separate inner TCP service. |
+| **Transport/listen ports** | `1–65535` | Peer/listener selection for UDP/TCP carriers, L2TP, WireGuard and SSH. Speed tests use a separate TCP control port. |
 | **L2TP IDs / encapsulation** | Positive tunnel/session IDs; `udp` or `ip` | Identify the Ethernet pseudowire and its carrier. |
 | **ESP cipher / derivation / secret** | Managed CBC/HMAC with HKDF; matching random secret | Encryption/authentication and key derivation for new ESP peers. |
 | **WireGuard keys / Allowed IPs** | Local private key, peer public key, optional shared PSK, IP prefixes | Peer authentication and which inner destinations belong to the peer. |
@@ -246,17 +267,26 @@ A conservative starting MTU such as `1400` can help on a 1500-byte path, but it 
 
 ## Built-in tunnel speed tests
 
-No iperf3 installation is required. Save the same generated **32–128 printable ASCII-character test key, without spaces** and test port on both peers. The listener binds to the local inner tunnel IP and restricts tests to the configured peer; leaving the key blank disables it.
+Use **Speed tests** with an enabled managed pair. Configure the same random 32–128 character printable ASCII test key without spaces and the same test port on each end. Use a separate key for each pair. The inner listener accepts the saved peer. No iperf3 installation is needed. Test authentication does not encrypt an otherwise unencrypted carrier.
 
-Use the tunnel's Speed Test action. The panel measures upload and download separately, with four TCP streams for ten seconds in each direction. The result reflects the tunnel path, not general Internet speed or a raw UDP loss/jitter benchmark. Tests consume traffic only when explicitly requested. Authentication uses a challenge/HMAC exchange; the test key is separate from tunnel encryption keys and does not encrypt an otherwise unencrypted carrier.
+1. Verify the inner addresses and peer reachability. Select **Through tunnel** for the inner path. The node verifies the outgoing device and binds the source to the selected path. Resolve route mismatches before testing.
+2. Choose upload, download or both directions in sequence. TCP accepts 1–4 streams and 1–15 seconds per direction. A limit of `0` means uncapped. Start with a modest bandwidth limit. UDP requires one stream and 1–100 Mbps. UDP sessions negotiate temporary data ports over the TCP control connection. Check the peer-specific firewall policy for both transports.
+3. Follow the measured transfer and cancel if needed. One local job runs at a time. Compare the latest 100 results, inspect missing samples and export JSON. Keep test options and competing load comparable across runs.
 
-For a standalone peer:
+For **Direct to peer**, explicitly start a temporary listener on the other node's saved outer IP. Restrict access to the initiating outer IP. Place the same test key in an owner-only regular file with mode `0600` and adjust the documentation addresses and port below.
 
 ```sh
-imonitor speedtest-server --bind 10.20.0.2:5201 --peer 10.20.0.1 --token SHARED_TEST_TOKEN
+sudo imonitor speedtest-server --bind 203.0.113.20:5201 \
+  --peer 198.51.100.10 --token-file /run/imonitor-test.key --lifetime 120
 ```
 
-Replace the sample inner IPs and token with your configured values. Test after bidirectional ping works, and keep the native test port reachable through the tunnel.
+The listener stops after the requested lifetime, up to 300 seconds. Retire the temporary key file and peer-specific firewall exception after testing. The direct path excludes the selected tunnel device. Confirm the actual measured interface before comparing results.
+
+## API and live events
+
+Open **API reference** at `/admin/api` to search the routes, download the OpenAPI 3.1 specification, copy cURL, Python and JavaScript examples, test requests and issue scoped credentials. The machine-readable specification is served at `/api/v1/openapi.json`. The [coverage matrix](docs/api-coverage.md) distinguishes supported v1 operations from administrative tasks that still use the panel. Browser tests in the explorer act on the current node and can change its configuration.
+
+Use HTTPS and short-lived tokens with the minimum permissions required. The [automation guide](docs/api.md) walks through registration, tunnel staging, historical metrics, speed tests, alerts, idempotency and revocation. The shared WebSocket at `/api/v1/events` carries authorized snapshots and activity. See [event schemas, permissions, fallback and proxy configuration](docs/realtime.md).
 
 ## Network tools in practice
 
@@ -285,7 +315,9 @@ A retained optional Radar integration can run centrally supplied HTTPS/ICMP prob
 | **Interface cannot be created** | Kernel module, required tool, privileges, selected IP family and the error in tunnel details/service logs. EtherIP needs an external implementation. |
 | **Interface exists, but peer ping fails** | Swapped inner addresses, matching protocol/keys/IDs, outer firewall rules, peer configuration and return routes. |
 | **Wrong local source or source-interface error** | `ip route get PEER_OUTER_IP` (or `ip -6 route get ...`). Select an address/interface that exists and matches the required route; fix host routing if needed. |
-| **Small packets work; large ones fail** | MTU and path-MTU restrictions. Account for outer headers and match both peers. |
+| **ESP underlay alert or suspended repair** | Check the parent link, local outer address and preferred source for each affected peer. Review [watchdog safety and recovery](docs/esp-watchdog.md) before any change. |
+| **SSH host verification fails** | Verify the server fingerprint independently and correct the trusted hosts entry for the exact IP and port. |
+| **Small packets work but large ones fail** | Check path MTU, encapsulation overhead and packet limits on both peers. |
 | **UDP monitor sends successfully but is degraded** | Enable a valid response check. A UDP send-only probe cannot confirm a responsive service. |
 | **Proxy endpoint is up but users cannot browse** | A direct check only confirms the listener. Test a real authenticated local proxy entry and its target request. |
 | **WireGuard endpoint responds but no tunnel traffic** | Peer public keys/PSK, Allowed IPs, latest handshake, routes and the UDP firewall path. |
@@ -301,16 +333,18 @@ ip -s link show dev TUNNEL_INTERFACE
 ip route get PEER_OUTER_IP
 ping -I TUNNEL_INTERFACE PEER_INNER_IP
 sudo wg show                  # WireGuard peers/handshakes
-sudo ip xfrm state            # ESP states
-sudo ip xfrm policy           # ESP policies
+sudo ip -s xfrm state list nokeys   # ESP counters without keys
 ```
 
-Replace the uppercase placeholders. XFRM state output can contain key material; review it before sharing diagnostics.
+Replace the uppercase placeholders. Keep network inventories and diagnostics private. Never include raw XFRM state dumps in a bug report.
+
+Manual and scheduled ESP checks use the same [watchdog](docs/esp-watchdog.md). It checks host prerequisites before writing and reports local XFRM health separately from the interface-bound peer probe. Externally managed and observe-only checks stay read-only. Three failed repairs within ten minutes suspend further automatic writes while inspections continue. Restore persistent host settings through the existing network manager. A healthy local inspection and successful protected peer probe clear suspension. Missing legacy static AES-GCM associations require coordinated migration.
 
 ## Runtime dependencies
 
 | Function | Tools |
 | --- | --- |
+| Database | `sqlite3` CLI with JSON functions and `-json` |
 | HTTP/HTTPS and proxy requests | `curl` |
 | ICMP probes | `ping` |
 | Kernel interfaces and packet controls | `ip`, `tc`, `iptables` / `ip6tables`; appropriate kernel modules and network administration privileges |
@@ -318,12 +352,13 @@ Replace the uppercase placeholders. XFRM state output can contain key material; 
 | Source-IP XDP controls | Packaged `imonitor-bpf` + `xdp_ingress.o`, optionally `bpftool`, and a compatible kernel |
 | TUN/UDP | `socat` and `/dev/net/tun` |
 | TUN/ICMP | `ptunnel-ng` and `/dev/net/tun` |
-| SSH TUN | OpenSSH client/server, `/dev/net/tun`; `sshpass` for password mode |
+| SSH TUN | OpenSSH client/server, trusted host keys, `/dev/net/tun` and `sshpass` for password mode |
+| Encrypted overlay adapters | `/dev/net/tun` and the chosen daemon and provisioning tools. Check [minimum supported versions](docs/installer-upgrade.md#optional-managed-tunnels). |
 | Local Xray proxy provisioning | A separately installed Xray executable |
 | File backups | `tar`, `gzip`; `xz` for tar.xz, `zip` for ZIP, protocol-capable `curl` for FTP/SFTP, `aws` CLI for S3 |
 | XLSX export | `zip` |
 
-The installer requests common network tools. Availability varies by distribution; install optional feature dependencies when you use them.
+Fresh installations request common network tools. On upgrades, check dependencies before stopping the existing service. The installer checks enabled managed overlays. Administrators must provision their credentials separately.
 
 ## Build and run from source
 
@@ -350,13 +385,13 @@ Initialize a **new** manual node, then serve it:
 
 Initialization prints a generated password. For an existing node, use its original database/runtime paths and run `serve`; do not initialize a replacement database. The old `--plan` option is accepted for compatibility and has no licensing effect.
 
-[Manual binary setup](docs/local-release.md) · [Installer and rollback](docs/installer-upgrade.md) · [Tunnel settings](docs/tunnel-profiles.md)
+[Installer and rollback](docs/installer-upgrade.md) · [Tunnel settings](docs/tunnel-profiles.md) · [API guide](docs/api.md)
 
 ## Validation and further reading
 
-Recorded local checks include 113 passing Windows Rust tests, 115 normal Linux Rust tests, privileged tunnel/source-IP traffic fixtures, 83 browser checks, 46 running-app HTTP/SQLite checks and 10 installer fixtures. See [the recorded scope](docs/local-validation-2.1.0.md).
+Run privileged tests only in disposable Linux guests with synthetic peers. The [overlay acceptance report](docs/overlay-acceptance.md) records package versions, paired traffic, restart checks and guest measurements for the five new protocols. The [ESP guide](docs/esp-watchdog.md#isolated-verification) describes isolated fault injection. The [2.1.0 validation record](docs/local-validation-2.1.0.md) applies to the previous release only.
 
-Local acceptance establishes behavior on the tested guest. It does not guarantee speed, latency or loss on every network, and a two-host WAN comparison against 1.2.2 is still needed. Use the [protocol validation guide](docs/protocol-validation.md) and [benchmark worksheet](docs/benchmark-record.csv) for repeatable measurements.
+Virtualized test results vary with host load and emulation. Use the [protocol validation guide](docs/protocol-validation.md) and [benchmark worksheet](docs/benchmark-record.csv) for repeatable comparisons against your existing release on dedicated test hosts.
 
 - [Official releases and checksums](https://github.com/iranmonitor/imonitor/releases)
 - [Linux peer acceptance](docs/linux-acceptance.md)
