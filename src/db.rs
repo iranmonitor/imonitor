@@ -7,11 +7,21 @@ use crate::app_types::{
 use crate::types::CheckResult;
 use serde_json::{json, Value};
 use std::path::PathBuf;
-use std::process::Command;
+use std::io::{Read, Write};
+use std::process::{Command, Stdio};
+use std::sync::{Condvar, Mutex};
+use std::time::Duration;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const MAX_STORED_SNAPSHOTS: u64 = 100_000;
 const SQLITE_BUSY_TIMEOUT_MS: &str = "15000";
+
+// Random session cookies are bearer secrets. Keep only their digests at rest.
+pub(crate) fn session_hash(token: &str) -> String {
+    use base64::Engine;
+    let digest = ring::digest::digest(&ring::digest::SHA256, token.as_bytes());
+    format!("sha256:{}", base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(digest.as_ref()))
+}
 
 pub struct Database {
     path: PathBuf,
@@ -22,10 +32,49 @@ impl Database {
         Self { path: path.into() }
     }
 
+    // Create the file privately before sqlite can create a journal. Tighten
+    // legacy files by descriptor, never through a symlink or shared hard link.
+    fn secure_files(&self) -> Result<(), String> {
+        #[cfg(unix)]
+        {
+            use std::fs::{self, OpenOptions, Permissions};
+            use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+            for suffix in ["", "-wal", "-shm", "-journal"] {
+                let mut path = self.path.as_os_str().to_owned();
+                path.push(suffix);
+                let mut options = OpenOptions::new();
+                options.read(true).write(true).mode(0o600);
+                let original = match fs::symlink_metadata(&path) {
+                    Ok(meta) if meta.is_file() && meta.nlink() == 1 => Some(meta),
+                    Ok(_) => return Err("Database and journal paths must be unlinked regular files".into()),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        if !suffix.is_empty() { continue; }
+                        options.create_new(true);
+                        None
+                    }
+                    Err(e) => return Err(format!("Cannot inspect database permissions: {e}")),
+                };
+                let file = options.open(&path).map_err(|e| format!("Cannot open database file: {e}"))?;
+                let meta = file.metadata().map_err(|e| format!("Cannot inspect database file: {e}"))?;
+                if !meta.is_file() || meta.nlink() != 1 ||
+                    original.is_some_and(|m| m.dev() != meta.dev() || m.ino() != meta.ino()) {
+                    return Err("Database file changed during startup".into());
+                }
+                if meta.mode() & 0o7777 != 0o600 {
+                    file.set_permissions(Permissions::from_mode(0o600))
+                        .map_err(|e| format!("Cannot secure database file: {e}"))?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn init(&self) -> Result<(), String> {
+        self.secure_files()?;
         // WAL lets dashboard reads continue while the monitor cycle writes.
         self.exec("PRAGMA journal_mode=WAL;")?;
         let schema = r#"
+BEGIN IMMEDIATE;
 CREATE TABLE IF NOT EXISTS settings (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
@@ -76,8 +125,22 @@ CREATE TABLE IF NOT EXISTS snapshots (
     overall_status TEXT NOT NULL,
     system_json TEXT NOT NULL,
     results_json TEXT NOT NULL,
-    summary_json TEXT NOT NULL
+    summary_json TEXT NOT NULL,
+    result_slots TEXT
 );
+
+CREATE TABLE IF NOT EXISTS speed_job_results (
+    job_id TEXT PRIMARY KEY,
+    finished_at_unix INTEGER NOT NULL,
+    payload TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_speed_job_results_finished
+    ON speed_job_results(finished_at_unix, job_id);
+CREATE INDEX IF NOT EXISTS idx_admin_sessions_expires
+    ON admin_sessions(expires_at_unix);
+CREATE INDEX IF NOT EXISTS idx_checks_created
+    ON checks(created_at_unix, id);
 
 CREATE TABLE IF NOT EXISTS system_samples (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -235,81 +298,63 @@ CREATE TABLE IF NOT EXISTS backup_records (
     remote_locator TEXT NOT NULL DEFAULT '',
     created_at_unix INTEGER NOT NULL
 );
+CREATE INDEX IF NOT EXISTS idx_backup_records_job_target
+    ON backup_records(job_id, target_id, created_at_unix, id);
+CREATE INDEX IF NOT EXISTS idx_backup_records_created
+    ON backup_records(created_at_unix, id);
 "#;
-
-        self.exec(schema)?;
-        // Keep the old NOT NULL plan columns as inert compatibility fields so
-        // existing databases retain their check IDs, history, and foreign links.
-        // Application settings no longer persist or read license credentials.
-        self.exec("DELETE FROM settings WHERE key = 'plan_mode' OR substr(key, 1, 8) = 'license_';")?;
-        self.ensure_column_exists(
-            "tcp_conn_limit",
-            "target_port",
-            "INTEGER NOT NULL DEFAULT 443",
+        // Inspect once, before writing. Missing tables are created at the current
+        // schema by the same transaction. A conflicting concurrent migration
+        // fails closed with -bail and rolls back the entire transaction.
+        let columns = self.query_json(
+            "SELECT m.name AS tbl, p.name AS col FROM sqlite_master AS m
+             JOIN pragma_table_info(m.name) AS p WHERE m.type = 'table';"
         )?;
-        self.ensure_column_exists(
-            "checks",
-            "display_group",
-            "TEXT NOT NULL DEFAULT ''",
-        )?;
-        self.ensure_column_exists(
-            "checks",
-            "group_logo_url",
-            "TEXT NOT NULL DEFAULT ''",
-        )?;
-        self.ensure_column_exists(
-            "checks",
-            "group_logo_shape",
-            "TEXT NOT NULL DEFAULT 'rounded'",
-        )?;
-        self.ensure_column_exists(
-            "port_forward_rules",
-            "interface_name",
-            "TEXT NOT NULL DEFAULT ''",
-        )?;
-        self.ensure_column_exists(
-            "port_forward_rules",
-            "source_ip",
-            "TEXT NOT NULL DEFAULT ''",
-        )?;
-        self.ensure_column_exists(
-            "source_ip_rules",
-            "protocol",
-            "TEXT NOT NULL DEFAULT 'all'",
-        )?;
-        self.ensure_column_exists("source_ip_rules", "mode", "TEXT NOT NULL DEFAULT 'paired'")?;
-        self.ensure_column_exists(
-            "source_ip_rules",
-            "match_port",
-            "INTEGER NOT NULL DEFAULT 0",
-        )?;
-        self.ensure_column_exists(
-            "source_ip_rules",
-            "interface_name",
-            "TEXT NOT NULL DEFAULT ''",
-        )?;
-        self.ensure_column_exists(
-            "source_ip_rules",
-            "translate_ip",
-            "TEXT NOT NULL DEFAULT ''",
-        )?;
-        self.ensure_column_exists(
-            "backup_targets",
-            "endpoint",
-            "TEXT NOT NULL DEFAULT ''",
-        )?;
-        self.ensure_column_exists(
-            "backup_jobs",
-            "next_run_at_unix",
-            "INTEGER NOT NULL DEFAULT 0",
-        )?;
-
-        self.exec(
-            "INSERT OR IGNORE INTO tcp_conn_limit (id, enabled, target_port, limit_per_ip, last_status, updated_at_unix)
-             VALUES (1, 0, 443, 150, 'not_applied', 0);",
-        )?;
-
-        Ok(())
+        let exists = |table: &str| columns.iter().any(|r| r["tbl"] == table);
+        let mut migration = schema.to_string();
+        for (table, column, definition) in [
+            ("tcp_conn_limit", "target_port", "INTEGER NOT NULL DEFAULT 443"),
+            ("checks", "display_group", "TEXT NOT NULL DEFAULT ''"),
+            ("checks", "group_logo_url", "TEXT NOT NULL DEFAULT ''"),
+            ("checks", "group_logo_shape", "TEXT NOT NULL DEFAULT 'rounded'"),
+            ("port_forward_rules", "interface_name", "TEXT NOT NULL DEFAULT ''"),
+            ("port_forward_rules", "source_ip", "TEXT NOT NULL DEFAULT ''"),
+            ("source_ip_rules", "protocol", "TEXT NOT NULL DEFAULT 'all'"),
+            ("source_ip_rules", "mode", "TEXT NOT NULL DEFAULT 'paired'"),
+            ("source_ip_rules", "match_port", "INTEGER NOT NULL DEFAULT 0"),
+            ("source_ip_rules", "interface_name", "TEXT NOT NULL DEFAULT ''"),
+            ("source_ip_rules", "translate_ip", "TEXT NOT NULL DEFAULT ''"),
+            ("backup_targets", "endpoint", "TEXT NOT NULL DEFAULT ''"),
+            ("backup_jobs", "next_run_at_unix", "INTEGER NOT NULL DEFAULT 0"),
+            ("snapshots", "result_slots", "TEXT"),
+        ] {
+            if exists(table) && !columns.iter().any(|r| r["tbl"] == table && r["col"] == column) {
+                migration.push_str(&format!("ALTER TABLE {table} ADD COLUMN {column} {definition};\n"));
+            }
+        }
+        let now = unix_now();
+        if exists("admin_sessions") {
+            let legacy = self.query_json(&format!(
+                "SELECT token FROM admin_sessions WHERE expires_at_unix > {now}
+                 AND token NOT GLOB 'sha256:*';"
+            ))?;
+            for row in legacy {
+                let token = row["token"].as_str().ok_or("Invalid legacy session")?;
+                migration.push_str(&format!(
+                    "UPDATE admin_sessions SET token = {} WHERE token = {};\n",
+                    sql_quote(&session_hash(token)), sql_quote(token)
+                ));
+            }
+        }
+        // Retain the inert historical plan columns and all checks and history.
+        migration.push_str(&format!(
+            "DELETE FROM settings WHERE key = 'plan_mode' OR substr(key, 1, 8) = 'license_';
+             DELETE FROM admin_sessions WHERE expires_at_unix <= {now};
+             INSERT OR IGNORE INTO tcp_conn_limit (id, enabled, target_port, limit_per_ip, last_status, updated_at_unix)
+             VALUES (1, 0, 443, 150, 'not_applied', 0);
+             COMMIT;"
+        ));
+        self.exec(&migration)
     }
 
     pub fn count_rows(&self, table: &str) -> Result<u64, String> {
@@ -380,7 +425,9 @@ CREATE TABLE IF NOT EXISTS backup_records (
     }
 
     pub fn save_settings(&self, settings: &AppSettings) -> Result<(), String> {
-        self.exec("DELETE FROM settings WHERE key = 'plan_mode' OR substr(key, 1, 8) = 'license_';")?;
+        let mut transaction = String::from(
+            "BEGIN IMMEDIATE; DELETE FROM settings WHERE key = 'plan_mode' OR substr(key, 1, 8) = 'license_';\n"
+        );
         let entries = vec![
             ("app_name", settings.app_name.clone()),
             ("bind_addr", settings.bind_addr.clone()),
@@ -461,10 +508,11 @@ CREATE TABLE IF NOT EXISTS backup_records (
                 sql_quote(key),
                 sql_quote(&value)
             );
-            self.exec(&sql)?;
+            transaction.push_str(&sql);
+            transaction.push('\n');
         }
-
-        Ok(())
+        transaction.push_str("COMMIT;");
+        self.exec(&transaction)
     }
 
     pub fn ensure_admin_user(
@@ -479,10 +527,8 @@ CREATE TABLE IF NOT EXISTS backup_records (
             sql_quote(password_hash),
             unix_now()
         );
-        let before = self.count_rows("admin_users")?;
-        self.exec(&sql)?;
-        let after = self.count_rows("admin_users")?;
-        Ok(after > before)
+        let rows = self.query_json(&format!("{sql} SELECT changes() AS inserted;"))?;
+        Ok(rows.first().is_some_and(|row| row["inserted"] == 1))
     }
 
     pub fn get_admin_user_hash(&self, username: &str) -> Result<Option<(i64, String)>, String> {
@@ -551,12 +597,14 @@ CREATE TABLE IF NOT EXISTS backup_records (
 
     pub fn create_session(&self, user_id: i64, token: &str, expires_at_unix: u64) -> Result<(), String> {
         let sql = format!(
-            "INSERT INTO admin_sessions (token, user_id, expires_at_unix, created_at_unix)
-             VALUES ({}, {}, {}, {});",
-            sql_quote(token),
+            "BEGIN IMMEDIATE;
+             DELETE FROM admin_sessions WHERE expires_at_unix <= {now};
+             INSERT INTO admin_sessions (token, user_id, expires_at_unix, created_at_unix)
+             VALUES ({}, {}, {}, {now}); COMMIT;",
+            sql_quote(&session_hash(token)),
             user_id,
             expires_at_unix,
-            unix_now()
+            now = unix_now()
         );
         self.exec(&sql)
     }
@@ -564,9 +612,9 @@ CREATE TABLE IF NOT EXISTS backup_records (
     pub fn session_user_id(&self, token: &str) -> Result<Option<i64>, String> {
         let sql = format!(
             "SELECT user_id FROM admin_sessions
-             WHERE token = {} AND expires_at_unix >= {}
+             WHERE token = {} AND expires_at_unix > {}
              LIMIT 1;",
-            sql_quote(token),
+            sql_quote(&session_hash(token)),
             unix_now()
         );
         let rows = self.query_json(&sql)?;
@@ -577,7 +625,7 @@ CREATE TABLE IF NOT EXISTS backup_records (
     }
 
     pub fn delete_session(&self, token: &str) -> Result<(), String> {
-        let sql = format!("DELETE FROM admin_sessions WHERE token = {};", sql_quote(token));
+        let sql = format!("DELETE FROM admin_sessions WHERE token = {};", sql_quote(&session_hash(token)));
         self.exec(&sql)
     }
 
@@ -856,25 +904,37 @@ CREATE TABLE IF NOT EXISTS backup_records (
         } else {
             "{}".to_string()
         };
-        let compact_results = results
-            .iter()
-            .cloned()
-            .map(|mut result| {
-                // Historical charts only need the summary fields. Runtime-only
-                // diagnostic detail made the database grow by gigabytes.
-                result.details.clear();
-                result
-            })
-            .collect::<Vec<_>>();
+        // Keep explicitly typed measurements and redacted watchdog evidence.
+        // Never archive raw commands, arbitrary diagnostic blobs or secrets.
+        let mut compact_results = results.to_vec();
+        for result in &mut compact_results {
+            result.details.retain(|key, value| match key.as_str() {
+                "rx_bytes" | "tx_bytes" | "esp_failed_repairs" | "esp_watchdog_retry_secs" | "esp_watchdog_retry_at_unix" => value.is_u64(),
+                "packet_loss_percent" => value.as_f64().is_some_and(|n| (0.0..=100.0).contains(&n)),
+                "jitter_ms" => value.as_f64().is_some_and(|n| n >= 0.0),
+                "esp_underlay_ready" => value.is_boolean(),
+                "esp_failure_group" | "esp_watchdog_status" | "esp_watchdog_reason"
+                | "esp_local_status" | "esp_peer_status" => value.as_str().is_some_and(|s| s.len() <= 512),
+                "esp_repairs" => value.as_array().is_some_and(|items| {
+                    items.len() <= 32 && items.iter().all(|v| v.as_str().is_some_and(|s| s.len() <= 64))
+                }),
+                _ => false,
+            });
+        }
+        // A compact array of IDs lets a single-monitor lookup find its slot
+        // without parsing every other result object. Older rows stay untouched.
+        let slots = results.iter().map(|r| r.id.as_str()).collect::<Vec<_>>();
+        let result_slots = serde_json::to_string(&slots).map_err(|e| e.to_string())?;
         let results_json = serde_json::to_string(&compact_results)
             .map_err(|error| format!("failed to serialize check results: {error}"))?;
         let mut sql = format!(
             "BEGIN IMMEDIATE;
              INSERT INTO snapshots
-                (created_at_unix, plan_mode, overall_status, system_json, results_json, summary_json)
+                (created_at_unix, plan_mode, overall_status, system_json, results_json, summary_json, result_slots)
              VALUES
-                ({created_at}, 'unrestricted', {overall_status}, {system_json}, {results_json}, {summary_json});",
+                ({created_at}, 'unrestricted', {overall_status}, {system_json}, {results_json}, {summary_json}, {result_slots});",
             created_at = created_at_unix,
+            result_slots = sql_quote(&result_slots),
             overall_status = sql_quote(overall_status),
             system_json = sql_quote(&system_json),
             results_json = sql_quote(&results_json),
@@ -1070,34 +1130,27 @@ CREATE TABLE IF NOT EXISTS backup_records (
             format!("WHERE {}", time_conditions.join(" AND "))
         };
         let row_limit = limit.clamp(1, 2_000);
+        // Select only row IDs first. Materializing full snapshot JSON would
+        // spill large ranges into SQLite's temporary storage. Legacy snapshots
+        // have NULL slots and may have unfiltered diagnostic details.
         let sql = format!(
             "WITH selected AS (
-                 SELECT id, created_at_unix, plan_mode, overall_status,
-                        system_json, results_json, summary_json
-                   FROM snapshots
-                   {where_clause}
-                  ORDER BY created_at_unix DESC, id DESC
-                  LIMIT {row_limit}
+                 SELECT id FROM snapshots {where_clause}
+                  ORDER BY created_at_unix DESC, id DESC LIMIT {row_limit}
              )
-             SELECT snapshot.id, snapshot.created_at_unix, snapshot.plan_mode,
-                    snapshot.overall_status, snapshot.system_json,
-                    json_array(json_object(
-                        'id', json_extract(result.value, '$.id'),
-                        'kind', json_extract(result.value, '$.kind'),
-                        'status', json_extract(result.value, '$.status'),
-                        'message', json_extract(result.value, '$.message'),
-                        'observed_at_unix', json_extract(result.value, '$.observed_at_unix'),
-                        'duration_ms', json_extract(result.value, '$.duration_ms'),
-                        'latency_ms', json_extract(result.value, '$.latency_ms'),
-                        'ip_version', json_extract(result.value, '$.ip_version'),
-                        'endpoint', json_extract(result.value, '$.endpoint'),
-                        'details', json('{{}}')
-                    )) AS results_json,
-                    snapshot.summary_json
-               FROM selected AS snapshot
-               JOIN json_each(snapshot.results_json) AS result
-              WHERE json_extract(result.value, '$.id') = {}
-              ORDER BY snapshot.created_at_unix ASC, snapshot.id ASC;",
+             SELECT s.id, s.created_at_unix, s.plan_mode, s.overall_status, s.system_json,
+                    '[' || CASE WHEN s.result_slots IS NULL
+                        THEN json_set(result.value, '$.details', json('{{}}'))
+                        ELSE json_extract(s.results_json, '$[' || result.key || ']')
+                    END || ']' AS results_json,
+                    s.summary_json
+               FROM selected
+               JOIN snapshots AS s ON s.id = selected.id
+               JOIN json_each(COALESCE(s.result_slots, s.results_json)) AS result
+              WHERE CASE WHEN s.result_slots IS NULL
+                         THEN json_extract(result.value, '$.id')
+                         ELSE result.value END = {}
+              ORDER BY s.created_at_unix ASC, s.id ASC;",
             sql_quote(check_id),
         );
         let rows = self.query_json(&sql)?;
@@ -1786,8 +1839,10 @@ CREATE TABLE IF NOT EXISTS backup_records (
     }
 
     pub fn delete_backup_target(&self, target_id: i64) -> Result<(), String> {
-        self.exec(&format!("DELETE FROM backup_job_targets WHERE target_id = {};", target_id))?;
-        self.exec(&format!("DELETE FROM backup_targets WHERE id = {};", target_id))
+        self.exec(&format!(
+            "BEGIN IMMEDIATE; DELETE FROM backup_job_targets WHERE target_id = {target_id};
+             DELETE FROM backup_targets WHERE id = {target_id}; COMMIT;"
+        ))
     }
 
     pub fn add_backup_job(
@@ -1819,13 +1874,13 @@ CREATE TABLE IF NOT EXISTS backup_records (
             next_run_at_unix = next_run_at_unix,
             now = now
         );
-        self.exec(&sql)?;
-        let rows = self.query_json("SELECT last_insert_rowid() AS id;")?;
-        Ok(rows
+        // SQLite insert IDs are connection-local.
+        self.query_json(&format!("{sql} SELECT last_insert_rowid() AS id;"))?
             .first()
             .and_then(|row| row.get("id"))
             .and_then(Value::as_i64)
-            .unwrap_or(0))
+            .filter(|id| *id > 0)
+            .ok_or_else(|| "Missing inserted backup job ID".to_string())
     }
 
     pub fn list_backup_jobs(&self) -> Result<Vec<BackupJob>, String> {
@@ -1885,24 +1940,23 @@ CREATE TABLE IF NOT EXISTS backup_records (
     }
 
     pub fn delete_backup_job(&self, job_id: i64) -> Result<(), String> {
-        self.exec(&format!("DELETE FROM backup_job_targets WHERE job_id = {};", job_id))?;
-        self.exec(&format!("DELETE FROM backup_records WHERE job_id = {};", job_id))?;
-        self.exec(&format!("DELETE FROM backup_jobs WHERE id = {};", job_id))
+        self.exec(&format!(
+            "BEGIN IMMEDIATE; DELETE FROM backup_job_targets WHERE job_id = {job_id};
+             DELETE FROM backup_records WHERE job_id = {job_id};
+             DELETE FROM backup_jobs WHERE id = {job_id}; COMMIT;"
+        ))
     }
 
     pub fn replace_backup_job_targets(&self, job_id: i64, target_ids: &[i64]) -> Result<(), String> {
-        self.exec(&format!("DELETE FROM backup_job_targets WHERE job_id = {};", job_id))?;
         let now = unix_now();
+        let mut sql = format!("BEGIN IMMEDIATE; DELETE FROM backup_job_targets WHERE job_id = {job_id};");
         for target_id in target_ids {
-            let sql = format!(
-                "INSERT INTO backup_job_targets (job_id, target_id, created_at_unix) VALUES ({job_id}, {target_id}, {now});",
-                job_id = job_id,
-                target_id = target_id,
-                now = now
-            );
-            self.exec(&sql)?;
+            sql.push_str(&format!(
+                "INSERT INTO backup_job_targets (job_id, target_id, created_at_unix) VALUES ({job_id}, {target_id}, {now});"
+            ));
         }
-        Ok(())
+        sql.push_str("COMMIT;");
+        self.exec(&sql)
     }
 
     pub fn list_backup_job_targets(&self) -> Result<Vec<BackupJobTargetLink>, String> {
@@ -2045,76 +2099,115 @@ CREATE TABLE IF NOT EXISTS backup_records (
     }
 
     pub fn exec(&self, sql: &str) -> Result<(), String> {
-        let output = Command::new("sqlite3")
-            .arg("-cmd")
-            .arg(format!(".timeout {SQLITE_BUSY_TIMEOUT_MS}"))
-            .arg("-cmd")
-            .arg("PRAGMA synchronous=NORMAL;")
-            .arg(self.path.as_os_str())
-            .arg(sql)
-            .output()
-            .map_err(|error| format!("failed to execute sqlite3: {error}"))?;
-
-        if output.status.success() {
-            Ok(())
-        } else {
-            Err(String::from_utf8_lossy(&output.stderr).trim().to_string())
-        }
+        self.run_sql(sql, false).map(|_| ())
     }
 
     pub fn query_json(&self, sql: &str) -> Result<Vec<Value>, String> {
-        let output = Command::new("sqlite3")
-            .arg("-cmd")
-            .arg(format!(".timeout {SQLITE_BUSY_TIMEOUT_MS}"))
-            .arg("-cmd")
-            .arg("PRAGMA synchronous=NORMAL;")
-            .arg("-json")
-            .arg(self.path.as_os_str())
-            .arg(sql)
-            .output()
-            .map_err(|error| format!("failed to execute sqlite3 json query: {error}"))?;
-
-        if !output.status.success() {
-            return Err(String::from_utf8_lossy(&output.stderr).trim().to_string());
-        }
-
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let trimmed = stdout.trim();
-        if trimmed.is_empty() {
+        let bytes = self.run_sql(sql, true)?;
+        if bytes.iter().all(u8::is_ascii_whitespace) {
             return Ok(Vec::new());
         }
-        serde_json::from_str::<Vec<Value>>(trimmed)
-            .map_err(|error| format!("failed to parse sqlite json output: {error}"))
+        serde_json::from_slice(&bytes)
+            .map_err(|_| "Invalid SQLite response. Check sqlite3 JSON support.".to_string())
     }
 
-    fn ensure_column_exists(
-        &self,
-        table: &str,
-        column: &str,
-        definition: &str,
-    ) -> Result<(), String> {
-        let pragma = format!("PRAGMA table_info({table});");
-        let columns = self.query_json(&pragma)?;
-        let exists = columns.iter().any(|entry| {
-            entry
-                .get("name")
-                .and_then(Value::as_str)
-                .map(|name| name == column)
-                .unwrap_or(false)
-        });
-
-        if exists {
-            return Ok(());
+    // SQL may include private keys, session cookies or credentials. Pass it
+    // only through a private pipe. The SQLite shell echoes SQL on many errors,
+    // so never forward its stderr or return it to the dashboard.
+    fn run_sql(&self, sql: &str, query: bool) -> Result<Vec<u8>, String> {
+        const LIMIT: u64 = 64 * 1024 * 1024;
+        let _slot = SqlSlot::acquire()?;
+        let path = if self.path.is_absolute() {
+            self.path.clone()
+        } else {
+            std::env::current_dir().map_err(|e| e.to_string())?.join(&self.path)
+        };
+        let mut cmd = Command::new("sqlite3");
+        cmd.args(["-batch", "-bail", "-init", if cfg!(windows) { "NUL" } else { "/dev/null" }])
+            .arg("-cmd").arg(format!(".timeout {SQLITE_BUSY_TIMEOUT_MS}"))
+            .arg("-cmd").arg("PRAGMA synchronous=NORMAL; PRAGMA trusted_schema=OFF;")
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+        if query {
+            cmd.arg("-json");
         }
-
-        let sql = format!("ALTER TABLE {table} ADD COLUMN {column} {definition};");
-        self.exec(&sql)
+        let mut child = cmd.arg(path).spawn().map_err(|e| format!("Cannot start sqlite3: {e}"))?;
+        let mut input = child.stdin.take().expect("piped stdin");
+        let output = child.stdout.take().expect("piped stdout");
+        // Each call has at most one result-producing statement, at the end.
+        // The timeout covers blocked pipes. Keep the permit until wait() reaps
+        // the child even when it ignores termination during filesystem I/O.
+        std::thread::scope(|scope| {
+            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            let worker = std::thread::Builder::new().name("sqlite-io".into()).spawn_scoped(scope, move || {
+                let mut bytes = Vec::new();
+                let result = input.write_all(sql.as_bytes()).and_then(|_| input.write_all(b"\n"));
+                drop(input);
+                let result = result.and_then(|_| output.take(LIMIT + 1).read_to_end(&mut bytes));
+                let _ = tx.send(result.map(|_| bytes));
+            });
+            let result = if worker.is_err() {
+                Err("Unable to start SQLite I/O worker".to_string())
+            } else {
+                match rx.recv_timeout(Duration::from_secs(30)) {
+                    Ok(Ok(bytes)) if bytes.len() as u64 <= LIMIT => Ok(bytes),
+                    Ok(Ok(_)) => Err("SQLite result exceeded 64 MiB. Narrow the requested range.".into()),
+                    Ok(Err(_)) => Err("SQLite pipe failed. Check database permissions and storage.".into()),
+                    Err(_) => Err("SQLite command exceeded its time budget. Check storage and locks.".into()),
+                }
+            };
+            if result.is_err() {
+                let _ = child.kill();
+            }
+            let status = child.wait().map_err(|e| format!("Cannot reap sqlite3: {e}"))?;
+            let bytes = result?;
+            if !status.success() {
+                return Err("SQLite operation failed. Check schema, permissions, free space and locks.".into());
+            }
+            Ok(bytes)
+        })
     }
+}
 
+static SQL_ACTIVE: Mutex<usize> = Mutex::new(0);
+static SQL_AVAILABLE: Condvar = Condvar::new();
+struct SqlSlot;
+
+impl SqlSlot {
+    fn acquire() -> Result<Self, String> {
+        const MAX_PROCESSES: usize = 8;
+        let active = SQL_ACTIVE.lock().unwrap_or_else(|p| p.into_inner());
+        let (mut active, _) = SQL_AVAILABLE
+            .wait_timeout_while(active, Duration::from_secs(3), |n| *n >= MAX_PROCESSES)
+            .unwrap_or_else(|p| p.into_inner());
+        if *active >= MAX_PROCESSES {
+            return Err("SQLite is busy. Retry shortly.".into());
+        }
+        *active += 1;
+        Ok(Self)
+    }
+}
+
+impl Drop for SqlSlot {
+    fn drop(&mut self) {
+        *SQL_ACTIVE.lock().unwrap_or_else(|p| p.into_inner()) -= 1;
+        SQL_AVAILABLE.notify_one();
+    }
 }
 
 pub fn sql_quote(value: &str) -> String {
-    format!("'{}'", value.replace('\'', "''"))
+    // Control characters must not become shell input lines or truncate a
+    // statement. Preserve their UTF-8 bytes exactly, including CRLF and NUL.
+    if value.bytes().any(|b| b.is_ascii_control()) {
+        use std::fmt::Write;
+        let mut text = String::from("CAST(X'");
+        for byte in value.bytes() {
+            write!(&mut text, "{byte:02x}").expect("write to String");
+        }
+        text.push_str("' AS TEXT)");
+        text
+    } else {
+        format!("'{}'", value.replace('\'', "''"))
+    }
 }
 
 pub fn bool_to_sql_int(value: bool) -> i64 {
@@ -2177,6 +2270,106 @@ mod tests {
     use crate::types::{CheckResult, CheckStatus};
     use serde_json::json;
     use std::collections::BTreeMap;
+
+    fn fixture(name: &str) -> Database {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        Database::new(std::env::temp_dir().join(format!(
+            "imonitor-{name}-{}-{unique}.db", std::process::id()
+        )))
+    }
+
+    #[test]
+    fn migration_is_atomic_and_digesting_sessions_is_repeatable() {
+        let db = fixture("migrate");
+        db.exec(&format!(
+            "CREATE TABLE admin_sessions(token TEXT PRIMARY KEY, user_id INTEGER NOT NULL,
+                expires_at_unix INTEGER NOT NULL, created_at_unix INTEGER NOT NULL);
+             INSERT INTO admin_sessions VALUES ('legacy-cookie', 7, {}, 1), ('expired-cookie', 8, 2, 1);
+             CREATE TABLE settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+             INSERT INTO settings VALUES ('plan_mode', 'free');
+             CREATE TRIGGER reject_upgrade BEFORE DELETE ON settings
+                BEGIN SELECT RAISE(ABORT,'synthetic rollback'); END;", unix_now() + 600
+        )).unwrap();
+        assert!(db.init().is_err());
+        assert!(db.query_json("SELECT name FROM sqlite_master WHERE name='speed_job_results';").unwrap().is_empty());
+        assert_eq!(db.query_json("SELECT token FROM admin_sessions WHERE user_id=7;").unwrap()[0]["token"], "legacy-cookie");
+        db.exec("DROP TRIGGER reject_upgrade;").unwrap();
+        db.init().unwrap();
+        db.create_session(9, "fresh-cookie", unix_now() + 600).unwrap();
+        db.init().unwrap();
+        assert_eq!(db.count_rows("admin_sessions").unwrap(), 2);
+        assert_eq!(db.session_user_id("legacy-cookie").unwrap(), Some(7));
+        assert_eq!(db.session_user_id("fresh-cookie").unwrap(), Some(9));
+        assert_eq!(db.session_user_id(&super::session_hash("legacy-cookie")).unwrap(), None);
+        let stored = db.query_json("SELECT token FROM admin_sessions;").unwrap();
+        assert!(stored.iter().all(|r| r["token"].as_str().unwrap().starts_with("sha256:")));
+        db.delete_session("fresh-cookie").unwrap();
+        assert_eq!(db.session_user_id("fresh-cookie").unwrap(), None);
+        assert_eq!(db.count_rows("speed_job_results").unwrap(), 0);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&db.path).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        std::fs::remove_file(&db.path).unwrap();
+    }
+
+    #[test]
+    fn stdin_preserves_long_multiline_settings_and_never_echoes_failed_sql() {
+        let db = fixture("stdin");
+        db.init().unwrap();
+        let mut settings = db.load_settings().unwrap();
+        settings.notes = format!("O'Brien\r\n.quit\n' ;--\n{}", "z".repeat(140_000));
+        db.save_settings(&settings).unwrap();
+        assert_eq!(db.load_settings().unwrap().notes, settings.notes);
+        let error = db.exec("BEGIN IMMEDIATE; DELETE FROM settings;
+            INSERT INTO missing_table VALUES ('synthetic-private-value'); COMMIT;").unwrap_err();
+        assert!(!error.contains("synthetic-private-value"));
+        assert_eq!(db.load_settings().unwrap().notes, settings.notes);
+        let id = db.add_backup_job("sample", "[]", false, "tar.gz", "daily", 1, 8, false, 0).unwrap();
+        assert_eq!(db.list_backup_jobs().unwrap()[0].id, id);
+        assert!(id > 0);
+        std::fs::remove_file(&db.path).unwrap();
+    }
+
+    #[test]
+    fn slot_lookup_preserves_safe_measurements_and_reads_legacy_rows() {
+        let db = fixture("slots");
+        db.init().unwrap();
+        let mut result = CheckResult {
+            id: "peer's tunnel".into(), kind: "tunnel".into(), status: CheckStatus::Degraded,
+            message: "observing".into(), observed_at_unix: unix_now(), duration_ms: 9,
+            latency_ms: Some(5), ip_version: None, endpoint: None,
+            details: BTreeMap::from([
+                ("rx_bytes".to_string(), json!(119)),
+                ("tx_bytes".to_string(), json!(219)),
+                ("esp_watchdog_status".to_string(), json!("suspended")),
+                ("esp_repairs".to_string(), json!(["policy_out"])),
+                ("private_key".to_string(), json!("synthetic-private-value")),
+                ("jitter_ms".to_string(), json!("invalid")),
+            ])
+        };
+        db.save_snapshot("degraded", None, &[result.clone()], "{}").unwrap();
+        db.exec("UPDATE snapshots SET result_slots=NULL;").unwrap();
+        let mut other = result.clone();
+        other.id = "other".into();
+        result.details.insert("rx_bytes".to_string(), json!(121));
+        db.save_snapshot("degraded", None, &[other, result], "{}").unwrap();
+        let rows = db.check_snapshots_between("peer's tunnel", None, None, 10).unwrap();
+        assert_eq!(rows.len(), 2);
+        let old: Vec<CheckResult> = serde_json::from_str(&rows[0].results_json).unwrap();
+        assert!(old[0].details.is_empty());
+        let new: Vec<CheckResult> = serde_json::from_str(&rows[1].results_json).unwrap();
+        assert_eq!(new.len(), 1);
+        assert_eq!(new[0].id, "peer's tunnel");
+        assert_eq!(new[0].details.len(), 4);
+        assert_eq!(new[0].details["rx_bytes"], 121);
+        assert_eq!(new[0].details["esp_watchdog_status"], "suspended");
+        assert!(!db.latest_snapshot().unwrap().unwrap().results_json.contains("synthetic-private-value"));
+        assert!(db.check_snapshots_between("other", None, Some(1), 10).unwrap().is_empty());
+        std::fs::remove_file(&db.path).unwrap();
+    }
 
     #[test]
     fn upgrading_legacy_database_removes_credentials_and_retains_checks_and_history() {
