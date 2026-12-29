@@ -18,7 +18,7 @@ SSHD=${IMONITOR_SSHD_BINARY:-/usr/sbin/sshd}
 [[ -x "$SSHD" ]] || exit 64
 id sshd >/dev/null 2>&1 || { printf 'Guest needs sshd privilege-separation account (for example UID/GID 74, home /run/sshd, shell /usr/sbin/nologin).\n' >&2; exit 64; }
 mkdir -p /run/sshd
-"$TEST_BIN" --list | grep -q 'runner::tests::linux_native_tunnel_speed_fixture' || exit 64
+"$TEST_BIN" --list | grep 'runner::tests::linux_native_tunnel_speed_fixture' >/dev/null || exit 64
 RESULT_DIR="$RESULT_ROOT/ssh-results-$(date +%s)-$$"
 mkdir -p "$RESULT_DIR"
 printf 'mode\tresult\n' > "$RESULT_DIR/summary.tsv"
@@ -81,7 +81,7 @@ EOF
 
 start_app() {
     local ns=$1 side=$2
-    ip netns exec "$ns" "$PROD_BIN" serve --db "$MODE_DIR/$side.db" --data-dir "$MODE_DIR/$side-data" \
+    ip netns exec "$ns" env IMONITOR_SSH_KNOWN_HOSTS="$MODE_DIR/known_hosts" "$PROD_BIN" serve --db "$MODE_DIR/$side.db" --data-dir "$MODE_DIR/$side-data" \
         --listen 127.0.0.1:6060 > "$MODE_DIR/$side-serve.log" 2>&1 &
     PIDS+=("$!")
 }
@@ -158,6 +158,8 @@ check_mode() {
     setup_pair || return 1
     ssh-keygen -q -t ed25519 -N '' -C 'DISPOSABLE-ACCEPTANCE-ONLY' -f "$MODE_DIR/client-key" || return 1
     ssh-keygen -q -t ed25519 -N '' -C 'DISPOSABLE-HOST-ONLY' -f "$MODE_DIR/host-key" || return 1
+    # Pin the disposable server key directly from the fixture's trusted copy.
+    printf '[192.0.2.2]:2222 %s\n' "$(cat "$MODE_DIR/host-key.pub")" > "$MODE_DIR/known_hosts" || return 1
     cat > "$MODE_DIR/sshd.conf" <<EOF
 ListenAddress 192.0.2.2
 Port 2222
@@ -222,9 +224,10 @@ EOF
     ip -n "$NS_B" -s link show tun42 > "$MODE_DIR/counters-b.log"
 }
 
-failed=0
+failed=0 tested=0
 for MODE in ssh reverse_ssh; do
     [[ -z ${IMONITOR_SSH_MODES:-} || " $IMONITOR_SSH_MODES " == *" $MODE "* ]] || continue
+    tested=$((tested + 1))
     printf 'Testing production %s tunnel ...\n' "$MODE"
     if check_mode; then status=PASS; else status=FAIL; failed=$((failed + 1)); fi
     printf '%s\t%s\n' "$MODE" "$status" >> "$RESULT_DIR/summary.tsv"
@@ -232,4 +235,4 @@ for MODE in ssh reverse_ssh; do
     cleanup
 done
 printf 'SSH results: %s\nThese guest measurements are not a WAN performance comparison.\n' "$RESULT_DIR"
-[[ $failed -eq 0 ]]
+[[ $failed -eq 0 && $tested -gt 0 ]]

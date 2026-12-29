@@ -22,7 +22,7 @@ TEST_BIN="$TEST_BIN_DIR/$(basename "$2")"
 for tool in ip ping timeout grep cat; do
     command -v "$tool" >/dev/null || { printf 'Missing required guest tool: %s\n' "$tool" >&2; exit 64; }
 done
-if ! "$TEST_BIN" --list | grep -q 'runner::tests::linux_kernel_fixture_runtime'; then
+if ! "$TEST_BIN" --list | grep 'runner::tests::linux_kernel_fixture_runtime' >/dev/null; then
     printf 'The supplied binary lacks the Linux runtime acceptance test.\n' >&2
     exit 64
 fi
@@ -176,7 +176,12 @@ check_mode() {
         *) printf 'Invalid outer family: %s\n' "$OUTER_FAMILY" >&2; return 1 ;;
     esac
     # Explicit IP family excludes ARP; protocol and port exclude unrelated probes.
-    capture_filter="$capture_family and src host $OUTER_A and dst host $OUTER_B and $capture_family proto $capture_protocol"
+    # IPv6 GRE and IP tunnels can insert a Destination Options header
+    # (Tunnel Encapsulation Limit) before their carrier. Follow that chain,
+    # still matching both exact endpoints and the expected protocol number.
+    local qualifier=proto
+    if [[ $OUTER_FAMILY -eq 6 && -z $capture_port ]]; then qualifier=protochain; fi
+    capture_filter="$capture_family and src host $OUTER_A and dst host $OUTER_B and $capture_family $qualifier $capture_protocol"
     if [[ -n $capture_port ]]; then
         if [[ $capture_protocol -eq 6 ]]; then capture_filter+=" and tcp dst port $capture_port"
         else capture_filter+=" and udp dst port $capture_port"; fi
@@ -231,8 +236,13 @@ check_mode() {
         runtime "$NS_B" b 1 > "$RESULT_DIR/$MODE-monitor-b.log" 2>&1 || return 1
     fi
     if [[ $TUNNEL_PROTOCOL == esp ]]; then
-        ip -n "$NS_A" xfrm state list nokeys > "$RESULT_DIR/$MODE-xfrm-state.log" || return 1
-        ip -n "$NS_A" xfrm policy > "$RESULT_DIR/$MODE-xfrm-policy.log" || return 1
+        # The runtime fixture checks ownership and direction. Persist counts
+        # only, never XFRM dumps, even inside this disposable test namespace.
+        local states policies
+        states=$(set -o pipefail; ip -n "$NS_A" xfrm state list nokeys | awk '/^src / { n++ } END { print n+0 }') || return 1
+        policies=$(set -o pipefail; ip -n "$NS_A" xfrm policy | awk '/^src / { n++ } END { print n+0 }') || return 1
+        printf 'states=%s\npolicies=%s\n' "$states" "$policies" > "$RESULT_DIR/$MODE-xfrm-counts.log"
+        (( states >= 2 && policies >= 3 )) || return 1
     elif [[ $TUNNEL_PROTOCOL == wireguard ]]; then
         ip netns exec "$NS_A" wg show imtest0 latest-handshakes > "$RESULT_DIR/$MODE-wg-handshakes.log" || return 1
         awk '$2 > 0 { found=1 } END { exit !found }' "$RESULT_DIR/$MODE-wg-handshakes.log" || return 1

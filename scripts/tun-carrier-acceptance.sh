@@ -10,10 +10,14 @@ TEST_BIN_DIR=$(cd "$(dirname "$2")" && pwd) || exit 64
 TEST_BIN="$TEST_BIN_DIR/$(basename "$2")"
 PROD_BIN=${IMONITOR_PRODUCTION_BINARY:-/tests/bin/imonitor}
 [[ -x "$TEST_BIN" && -x "$PROD_BIN" && "$RESULT_ROOT" != *"'"* ]] || exit 64
-for tool in ip ping sqlite3 timeout awk grep cat cut sed socat ptunnel-ng tcpdump; do
+tools=(ip ping sqlite3 timeout awk grep cat cut sed tcpdump)
+selected=" ${IMONITOR_TUN_CARRIER_MODES:-tunudp4 tunudp6 tunbip4 tuntcp1 tuntcp4 tunicmp1 tunicmp4} "
+if [[ $selected == *" tunudp"* || $selected == *" tunbip"* ]]; then tools+=(socat); fi
+if [[ $selected == *" tunicmp"* ]]; then tools+=(ptunnel-ng ss sha256sum); fi
+for tool in "${tools[@]}"; do
     command -v "$tool" >/dev/null || { printf 'Missing guest prerequisite: %s\n' "$tool" >&2; exit 64; }
 done
-"$TEST_BIN" --list | grep -q 'runner::tests::linux_native_tunnel_speed_fixture' || exit 64
+"$TEST_BIN" --list | grep 'runner::tests::linux_native_tunnel_speed_fixture' >/dev/null || exit 64
 RESULT_DIR="$RESULT_ROOT/tun-carrier-results-$(date +%s)-$$"
 mkdir -p "$RESULT_DIR"
 printf 'mode\tresult\tphase\n' > "$RESULT_DIR/summary.tsv"
@@ -185,7 +189,11 @@ record_helpers() {
     for pid in $(ip netns pids "$ns"); do
         command=$(tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null) || continue
         case "$command" in
-            *' tun-helper '*|*socat*'TUN:'*|*ptunnel-ng*) printf '%s %s\n' "$pid" "$command" >> "$target" ;;
+            *ptunnel-ng*)
+                # The ICMP carrier passes a per-lane secret on argv. Keep the
+                # identity check without writing command arguments to the log.
+                printf '%s ptunnel-ng %s\n' "$pid" "$(sha256sum < "/proc/$pid/cmdline")" >> "$target" ;;
+            *' tun-helper '*|*socat*'TUN:'*) printf '%s %s\n' "$pid" "$command" >> "$target" ;;
         esac
     done
     sort -o "$target" "$target"
@@ -284,9 +292,10 @@ check_mode() {
     PHASE=complete
 }
 
-failed=0
+failed=0 tested=0
 for MODE in tunudp4 tunudp6 tunbip4 tuntcp1 tuntcp4 tunicmp1 tunicmp4; do
     [[ -z ${IMONITOR_TUN_CARRIER_MODES:-} || " $IMONITOR_TUN_CARRIER_MODES " == *" $MODE "* ]] || continue
+    tested=$((tested + 1))
     printf 'Testing production %s tunnel ...\n' "$MODE"
     if check_mode; then status=PASS; else
         status=FAIL; failed=$((failed + 1))
@@ -313,4 +322,4 @@ for MODE in tunudp4 tunudp6 tunbip4 tuntcp1 tuntcp4 tunicmp1 tunicmp4; do
     cleanup
 done
 printf 'TUN carrier results: %s\nThese guest measurements are not a WAN performance comparison.\n' "$RESULT_DIR"
-[[ $failed -eq 0 ]]
+[[ $failed -eq 0 && $tested -gt 0 ]]
