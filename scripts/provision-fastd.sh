@@ -9,21 +9,21 @@ export LC_ALL=C
 fail() { printf '%s\n' "$*" >&2; exit 1; }
 [[ $# == 4 ]] || fail "Usage: $0 interface new-output-dir a_inner_cidr b_inner_cidr"
 (( EUID == 0 )) || fail "Run as root on a trusted provisioning host."
-[[ $1 =~ ^[a-zA-Z0-9_-]{1,15}$ ]] || fail "Invalid interface name."
+[[ $1 =~ ^[a-zA-Z0-9_][a-zA-Z0-9_-]{0,14}$ && ! $1 =~ ^(lo|all|default)$ ]] || fail "Invalid interface name."
 [[ -n $2 && $2 != - ]] || fail "Choose a new output directory."
 
-valid_ip() {
-    [[ $1 =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}/([1-9]|[12][0-9]|3[0-2])$ ]] || return 1
-    local -a octets
-    local octet
-    IFS=. read -r -a octets <<< "${1%/*}"
-    for octet in "${octets[@]}"; do
-        [[ $octet == 0 || $octet != 0* ]] && (( 10#$octet < 256 )) || return 1
-    done
-    (( octets[0] > 0 && octets[0] != 127 && octets[0] < 224 ))
+inner_ip() {
+    local ip=${1%/*} a b c d
+    [[ $1 == */30 ]] || return 1
+    [[ $ip =~ ^(0|[1-9][0-9]{0,2})(\.(0|[1-9][0-9]{0,2})){3}$ ]] || return 1
+    IFS=. read -r a b c d <<< "$ip"
+    (( b < 256 && c < 256 && d < 256 && (d % 4 == 1 || d % 4 == 2) )) || return 1
+    (( a == 10 || (a == 172 && b >= 16 && b <= 31) || (a == 192 && b == 168) )) || return 1
+    printf '%d' "$(( (a << 24) | (b << 16) | (c << 8) | d ))"
 }
-valid_ip "$3" && valid_ip "$4" && [[ ${3%/*} != "${4%/*}" ]] ||
-    fail "Provide distinct unicast IPv4 inner addresses with CIDR prefixes."
+
+a_ip=$(inner_ip "$3") && b_ip=$(inner_ip "$4") && (( (a_ip ^ b_ip) == 3 )) ||
+    fail "Provide the two hosts in the same private IPv4 /30."
 
 version=$(fastd --version) || fail "Install fastd v22 or newer."
 [[ $version =~ ^fastd[[:space:]]+v?([0-9]+) ]] && (( BASH_REMATCH[1] >= 22 )) ||

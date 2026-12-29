@@ -14,7 +14,7 @@ scripts=$(cd -- "$(dirname -- "$0")" && pwd)
 fixture=runner::daemons::tests::linux_overlay_pair
 [[ -x $tests && -c /dev/net/tun ]] || { echo "Need a test binary and /dev/net/tun."; exit 64; }
 for tool in ip ping timeout grep; do command -v "$tool" >/dev/null; done
-"$tests" --list | grep -Fq "$fixture: test" || { echo 'Rust fixture missing'; exit 64; }
+"$tests" --list | grep -F "$fixture: test" >/dev/null || { echo 'Rust fixture missing'; exit 64; }
 
 pair() (
     set -eu
