@@ -120,6 +120,26 @@ the measured transfer time, including draining. These short emulated transfers
 are smoke tests. The previous release had no equivalent adapter baseline.
 No WAN speed ranking or relative improvement follows from these numbers.
 
+An additional run using executable SHA-256
+`357f62b0763bbebed0ae5e341aaeec52f1151985d4c6778e48314f55fc7536b6`
+exercised the live ownership check during reuse. For all five protocols,
+both endpoints rejected the wrong source interface without losing the working
+daemon, stopped when removed from the active set, recreated a fresh interface
+on restart, exchanged a new pair of protected probes and retired cleanly.
+All 14 unit tests and the two CLI interoperability tests passed again.
+
+| Program | Upload bytes | Upload Mbit/s | Download bytes | Download Mbit/s |
+| --- | ---: | ---: | ---: | ---: |
+| OpenVPN | 5,046,272 | 46.494 | 3,080,192 | 29.860 |
+| fastd | 3,211,264 | 31.058 | 4,259,840 | 42.192 |
+| Nebula | 2,555,904 | 21.311 | 2,818,048 | 24.785 |
+| tinc | 3,145,728 | 28.241 | 3,145,728 | 26.031 |
+| Yggdrasil | 1,703,936 | 12.915 | 1,900,544 | 15.068 |
+
+The two guest runs varied substantially. For example, Nebula download ranged
+from 24.785 to 85.772 Mbit/s. Use repeated measurements on dedicated physical
+hosts before selecting a deployment profile based on throughput.
+
 The tinc 1.1 branch remains a prerelease. The tested signed Alpine 3.22
 x86-64 `tinc-pre-1.1.18-r2` build emits an unknown version string. The
 provisioner accepts that special case only if both executables match their
