@@ -16,6 +16,7 @@ fn rows(text: &str) -> Result<Vec<Value>, String> {
 struct Link {
     up: bool,
     mtu: u64,
+    if_id: u32,
 }
 
 fn link(check: &TunnelCheck, name: &str, run: &mut Ip<'_>) -> Result<Option<Link>, String> {
@@ -42,18 +43,16 @@ fn link(check: &TunnelCheck, name: &str, run: &mut Ip<'_>) -> Result<Option<Link
     });
     if dev["ifname"] != name
         || dev["linkinfo"]["info_kind"] != "xfrm"
-        || actual != Some(resolve_xfrm_if_id(check))
-        || actual == Some(0)
+        || (check.auto_create_interface && actual != Some(resolve_xfrm_if_id(check)))
+        || actual.is_none_or(|id| id == 0)
         || dev["linkinfo"]["info_data"]["external"] == true
     {
         return Err(format!("ESP ownership conflict on {name}: expected XFRM type and if_id. Check the interface name and peer pair."));
     }
-    if let (Some(expected), Some(parent)) =
-        (check.source_interface.as_deref(), dev["link"].as_str())
-    {
-        if parent != expected {
+    if let Some(expected) = check.source_interface.as_deref() {
+        if dev["link"].as_str() != Some(expected) {
             return Err(format!(
-                "ESP interface {name} has a different parent than {expected}"
+                "ESP interface {name} has a different parent or its parent cannot be verified"
             ));
         }
     }
@@ -61,6 +60,7 @@ fn link(check: &TunnelCheck, name: &str, run: &mut Ip<'_>) -> Result<Option<Link
     Ok(Some(Link {
         up: flags.iter().any(|v| v == "UP"),
         mtu: dev["mtu"].as_u64().ok_or("Missing link MTU")?,
+        if_id: actual.ok_or("Missing XFRM ID")?,
     }))
 }
 
@@ -183,6 +183,55 @@ impl Inner {
         }
         Ok(present)
     }
+
+    fn verify_effective_route(&self, name: &str, run: &mut Ip<'_>) -> Result<(), String> {
+        // A correct main-table entry can be masked by policy routing.
+        let output = run(&[
+            "-j",
+            self.family,
+            "route",
+            "get",
+            &self.peer.to_string(),
+            "from",
+            &self.local.to_string(),
+        ])?;
+        let records = rows(&output)?;
+        if records.len() != 1
+            || records[0]["dev"] != name
+            || records[0]["dst"]
+                .as_str()
+                .and_then(|s| s.parse::<IpAddr>().ok())
+                != Some(self.peer)
+            || ["gateway", "via", "nexthops", "nhid", "encap"]
+                .iter()
+                .any(|key| !records[0][*key].is_null())
+        {
+            return Err("Conflicting effective ESP inner route. Check policy routing.".into());
+        }
+        Ok(())
+    }
+}
+
+/// Never promote an externally managed interface to a managed check, even
+/// temporarily. It may have its own XFRM ID, key schedule and object owners.
+pub(super) fn inspect_external(
+    check: &TunnelCheck,
+    details: &mut BTreeMap<String, Value>,
+) -> Result<(), String> {
+    let name = check
+        .interface
+        .as_deref()
+        .ok_or("Missing external ESP interface")?;
+    let inner = Inner::new(check)?;
+    let dev = link(check, name, &mut ip)?.ok_or("Missing external ESP interface")?;
+    if !dev.up || !inner.address_present(name, &mut ip)? || !inner.route_present(name, &mut ip)? {
+        details.insert("esp_local_status".into(), json!("drift"));
+        return Err("External ESP link, inner address or peer route unavailable".into());
+    }
+    inner.verify_effective_route(name, &mut ip)?;
+    esp_state::inspect_external(check, dev.if_id)?;
+    details.insert("esp_local_status".into(), json!("healthy"));
+    Ok(())
 }
 
 pub(super) fn ensure(
@@ -222,9 +271,16 @@ fn reconcile(
         .is_none_or(|dev| !dev.up || check.mtu.is_some_and(|mtu| dev.mtu != u64::from(mtu)))
         || !has_addr
         || !has_route;
+    if drift {
+        details.insert("esp_drift".into(), json!(true));
+    }
+    let verified_route = current.as_ref().is_some_and(|dev| dev.up) && has_addr && has_route;
+    if verified_route {
+        inner.verify_effective_route(name, run)?;
+    }
     if drift && repair {
         // No link writes if an existing security association or policy conflicts.
-        esp_state::audit_ownership(check, name)?;
+        esp_state::audit_ownership(check, name, current.is_some())?;
     }
     let owned = match current {
         Some(dev) => dev,
@@ -239,6 +295,7 @@ fn reconcile(
             }
             let plan = build_managed_tunnel_plan(&selected)?;
             for args in plan.commands {
+                esp_watchdog::attempting(details);
                 run(&args.iter().map(String::as_str).collect::<Vec<_>>())?;
             }
             repairs.push("interface".into());
@@ -262,6 +319,7 @@ fn reconcile(
         if !owned.up {
             args.push("up".into());
         }
+        esp_watchdog::attempting(details);
         run(&args.iter().map(String::as_str).collect::<Vec<_>>())?;
         let after = link(check, name, run)?.ok_or("ESP interface disappeared during repair")?;
         if !after.up || check.mtu.is_some_and(|n| u64::from(n) != after.mtu) {
@@ -285,6 +343,7 @@ fn reconcile(
             return Err(format!("Missing ESP inner address {cidr} on {name}"));
         }
         // Do not divert an entire customer subnet when restoring a single peer.
+        esp_watchdog::attempting(details);
         run(&[
             inner.family,
             "address",
@@ -303,11 +362,15 @@ fn reconcile(
         if !repair {
             return Err(format!("Missing ESP peer route {target} on {name}"));
         }
+        esp_watchdog::attempting(details);
         run(&[inner.family, "route", "add", &target, "dev", name])?;
         if !inner.route_present(name, run)? {
             return Err(format!("Failed to verify ESP route {target} on {name}"));
         }
         repairs.push("peer_route".into());
+    }
+    if !verified_route {
+        inner.verify_effective_route(name, run)?;
     }
     Ok(())
 }

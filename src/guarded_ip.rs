@@ -19,6 +19,16 @@ pub(crate) fn run(args: &[&str]) -> Result<String, String> {
     IP.execute("ip", args, None, IP_TIMEOUT)
 }
 
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn assert_ip_workers_reaped() {
+    let state = IP.state.lock().unwrap();
+    let (state, _) = IP
+        .available
+        .wait_timeout_while(state, QUEUE_TIMEOUT, |s| s.active > 0)
+        .unwrap();
+    assert_eq!(state.active, 0, "an ip worker still owns a child");
+}
+
 /// Supply one generated XFRM command over stdin. Never return batch output:
 /// iproute2 can echo the entire input line (including keys) on failure.
 pub(crate) fn batch(line: &str) -> Result<String, String> {
@@ -38,6 +48,31 @@ pub(crate) fn ping(args: &[&str], timeout_ms: u64) -> Result<String, String> {
     PING.execute("ping", args, None, budget)
 }
 
+fn is_wg_key(value: &str) -> bool {
+    use base64::Engine;
+    value.len() == 44
+        && base64::engine::general_purpose::STANDARD
+            .decode(value)
+            .is_ok_and(|bytes| bytes.len() == 32 && bytes.iter().any(|byte| *byte != 0))
+}
+
+/// WireGuard's own helper accepts the private key solely on stdin. Never
+/// surface command errors containing private input, or accept an echo as output.
+pub(crate) fn wg_public_key(private: &str) -> Result<String, String> {
+    static WG: Gate = Gate::new(4, Duration::from_secs(10));
+    if !is_wg_key(private) {
+        return Err("Invalid WireGuard private key".into());
+    }
+    let result = WG
+        .execute("wg", &["pubkey"], Some(format!("{private}\n")), IP_TIMEOUT)
+        .map_err(|_| "WireGuard key derivation failed. Check wireguard-tools.")?;
+    let public = result.trim();
+    if public == private || !is_wg_key(public) {
+        return Err("Invalid WireGuard public key output".into());
+    }
+    Ok(public.into())
+}
+
 struct Gate {
     limit: usize,
     cooldown: Duration,
@@ -47,6 +82,7 @@ struct Gate {
 
 struct GateState {
     active: usize,
+    waiting: usize,
     retry_at: Option<Instant>,
 }
 
@@ -67,6 +103,7 @@ impl Gate {
             cooldown,
             state: Mutex::new(GateState {
                 active: 0,
+                waiting: 0,
                 retry_at: None,
             }),
             available: Condvar::new(),
@@ -74,12 +111,21 @@ impl Gate {
     }
 
     fn acquire(&'static self, program: &str, wait: Duration) -> Result<Slot, String> {
-        let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         let cooling = |s: &GateState| s.retry_at.is_some_and(|until| Instant::now() < until);
-        let (mut state, _) = self
-            .available
-            .wait_timeout_while(state, wait, |s| s.active >= self.limit && !cooling(s))
-            .unwrap_or_else(|p| p.into_inner());
+        // Bound queued callers as well as running commands. Reaping workers
+        // keep their active slot even after their caller has timed out.
+        if state.active >= self.limit && !cooling(&state) {
+            if state.waiting >= self.limit {
+                return Err(format!("{program} command queue full"));
+            }
+            state.waiting += 1;
+            (state, _) = self
+                .available
+                .wait_timeout_while(state, wait, |s| s.active >= self.limit && !cooling(s))
+                .unwrap_or_else(|p| p.into_inner());
+            state.waiting -= 1;
+        }
         if cooling(&state) {
             return Err(format!(
                 "{program} temporarily paused after a command timeout"
@@ -172,9 +218,15 @@ fn wait_until(child: &mut Child, deadline: Instant) -> io::Result<ExitStatus> {
 }
 
 fn supervise(mut cmd: Command, input: Option<String>, deadline: Instant) -> io::Result<String> {
+    let public_key =
+        cmd.get_program() == "wg" && cmd.get_args().eq([std::ffi::OsStr::new("pubkey")]);
     if input.is_some() {
         cmd.stdin(Stdio::piped())
-            .stdout(Stdio::null())
+            .stdout(if public_key {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
             .stderr(Stdio::null());
     } else {
         cmd.stdin(Stdio::null())
@@ -204,6 +256,14 @@ fn supervise(mut cmd: Command, input: Option<String>, deadline: Instant) -> io::
             stdin.write_all(line.as_bytes())?;
             drop(stdin);
             let status = wait_until(&mut child.0, deadline)?;
+            if public_key && status.success() {
+                let stdout = child
+                    .0
+                    .stdout
+                    .take()
+                    .ok_or_else(|| io::Error::other("Missing public key"))?;
+                return read_bounded(stdout, 64);
+            }
             return if status.success() {
                 Ok(String::new())
             } else {
@@ -237,8 +297,8 @@ fn supervise(mut cmd: Command, input: Option<String>, deadline: Instant) -> io::
             Ok(stdout)
         } else if !stderr.trim().is_empty() {
             Err(io::Error::other(stderr.trim().to_owned()))
-        } else if cmd.get_program() == "ping" {
-            Err(io::Error::other("ping timed out or received no reply"))
+        } else if cmd.get_program() == "ping" && status.code() == Some(1) {
+            Err(io::Error::other("ping received no reply"))
         } else {
             Err(io::Error::other(format!(
                 "Network command failed ({status})"
@@ -250,6 +310,19 @@ fn supervise(mut cmd: Command, input: Option<String>, deadline: Instant) -> io::
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejects_malformed_wireguard_input_without_echo() {
+        use base64::Engine;
+        let key = base64::engine::general_purpose::STANDARD.encode([7u8; 32]);
+        assert!(is_wg_key(&key));
+        for bad in [format!("{key}\n"), "test-secret".into(), "A".repeat(44)] {
+            assert_eq!(
+                wg_public_key(&bad).unwrap_err(),
+                "Invalid WireGuard private key"
+            );
+        }
+    }
 
     #[test]
     fn no_partial_output_or_multiline_batches() {
@@ -270,6 +343,25 @@ mod tests {
         drop(first);
         let _next = TEST.acquire("ip", Duration::ZERO).unwrap();
         assert_eq!(TEST.state.lock().unwrap().active, 2);
+        assert_eq!(TEST.state.lock().unwrap().waiting, 0);
+    }
+
+    #[test]
+    fn queue_size_is_bounded_even_with_long_deadlines() {
+        static TEST: Gate = Gate::new(1, Duration::ZERO);
+        let held = TEST.acquire("ip", Duration::ZERO).unwrap();
+        let waiter = thread::spawn(|| TEST.acquire("ip", Duration::from_secs(5)).unwrap());
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while TEST.state.lock().unwrap().waiting == 0 {
+            assert!(Instant::now() < deadline);
+            thread::yield_now();
+        }
+        let error = TEST.acquire("ip", Duration::from_secs(5)).err().unwrap();
+        assert!(error.contains("queue full"));
+        drop(held);
+        drop(waiter.join().unwrap());
+        let state = TEST.state.lock().unwrap();
+        assert_eq!((state.active, state.waiting), (0, 0));
     }
 
     #[cfg(unix)]

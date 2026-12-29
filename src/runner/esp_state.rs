@@ -39,7 +39,8 @@ struct Flow {
     if_id: u32,
     reqid: u32,
     spi: u32,
-    crypto: EspStateCrypto,
+    // External checks never possess a key and cannot authorize writes.
+    crypto: Option<EspStateCrypto>,
 }
 
 impl Flow {
@@ -92,14 +93,17 @@ impl Flow {
                 )
             })
             && match &self.crypto {
-                EspStateCrypto::CbcHmacSha256 { .. } => {
+                None => return false,
+                Some(EspStateCrypto::CbcHmacSha256 { .. }) => {
                     count("enc") == 1 && count("auth-trunc") == 1 && count("aead") == 0
                 }
-                EspStateCrypto::LegacyGcm { .. } => {
+                Some(EspStateCrypto::LegacyGcm { .. }) => {
                     count("enc") == 0 && count("auth-trunc") == 0 && count("aead") == 1
                 }
             }
-            && esp_state_output_matches(output, self.reqid, self.if_id, &self.crypto)
+            && self.crypto.as_ref().is_some_and(|crypto| {
+                esp_state_output_matches(output, self.reqid, self.if_id, crypto)
+            })
     }
 
     fn policy_matches(&self, output: &str, dir: &str) -> bool {
@@ -241,7 +245,7 @@ impl Object<'_> {
                     f.reqid,
                     f.if_id,
                     f.wildcard(),
-                    &f.crypto,
+                    f.crypto.as_ref().ok_or("External ESP state is read-only")?,
                 )
                 .join(" "),
             ),
@@ -272,6 +276,17 @@ impl Inventory<'_> {
             .any(|(_, o)| matches!(o, Object::State(_)))
         {
             ensure_esp_creation_safe(check)?;
+        }
+        Ok(())
+    }
+
+    fn require_owner(&self, existing_link: bool) -> Result<(), String> {
+        // A predictable interface name and if_id alone are not sufficient
+        // evidence for taking over an already existing interface.
+        if existing_link && !self.present.iter().any(|o| matches!(o, Object::State(_))) {
+            return Err(
+                "ESP ownership conflict. No matching association on the existing XFRM link.".into(),
+            );
         }
         Ok(())
     }
@@ -340,7 +355,7 @@ impl Pair {
                 if_id,
                 reqid,
                 spi: resolve_esp_spi(src, dst, if_id, "out"),
-                crypto: derive_esp_state_crypto(check, src, dst)?,
+                crypto: Some(derive_esp_state_crypto(check, src, dst)?),
             })
         };
         Ok(Self {
@@ -368,19 +383,110 @@ impl Pair {
     }
 }
 
-pub(super) fn audit_ownership(check: &TunnelCheck, interface: &str) -> Result<(), String> {
-    Pair::new(check, interface)?
-        .inspect(&mut ip)?
-        .check_creation(check)
+pub(super) fn audit_ownership(
+    check: &TunnelCheck,
+    interface: &str,
+    existing_link: bool,
+) -> Result<(), String> {
+    let pair = Pair::new(check, interface)?;
+    let inventory = pair.inspect(&mut ip)?;
+    inventory.check_creation(check)?;
+    inventory.require_owner(existing_link)
+}
+
+/// Never assume an unrelated SA with one matching address proves that the
+/// configured external pair has directional policies and a usable XFRM path.
+pub(super) fn inspect_external(check: &TunnelCheck, if_id: u32) -> Result<(), String> {
+    let local = resolve_effective_local_outer(check)?
+        .parse::<IpAddr>()
+        .map_err(|_| "Invalid ESP local endpoint")?;
+    let peer = check
+        .outer_remote
+        .as_deref()
+        .and_then(|s| s.parse::<IpAddr>().ok())
+        .ok_or("Invalid ESP peer endpoint")?;
+    let inner = resolved_inner_local_ip(check)?
+        .parse::<IpAddr>()
+        .map_err(|_| "Invalid ESP inner address")?;
+    let remote = check
+        .inner_probe
+        .as_deref()
+        .and_then(|s| s.parse::<IpAddr>().ok())
+        .ok_or("Invalid ESP inner peer")?;
+    let states = ip(&["xfrm", "state", "list", "nokeys"])
+        .map_err(|_| "Cannot inspect external ESP states")?;
+    let out = observed_flow(&states, "out", if_id, local, peer, inner, remote)?;
+    let inbound = observed_flow(&states, "in", if_id, peer, local, remote, inner)?;
+    for (flow, dir) in [(&out, "out"), (&inbound, "in"), (&inbound, "fwd")] {
+        if !Object::Policy(flow, dir).present(&mut ip, "external policy")? {
+            return Err("Missing external ESP policy".into());
+        }
+    }
+    Ok(())
+}
+
+fn observed_flow(
+    states: &str,
+    dir: &'static str,
+    if_id: u32,
+    src: IpAddr,
+    dst: IpAddr,
+    inner_src: IpAddr,
+    inner_dst: IpAddr,
+) -> Result<Flow, String> {
+    let mut observed = None;
+    for record in states
+        .trim_start()
+        .strip_prefix("src ")
+        .into_iter()
+        .flat_map(|s| s.split("\nsrc "))
+    {
+        let words = record
+            .split_whitespace()
+            .take_while(|w| *w != "sel")
+            .collect::<Vec<_>>();
+        let (Some(reqid), Some(spi)) = (
+            field(&words, "reqid").and_then(number),
+            field(&words, "spi").and_then(number),
+        ) else {
+            continue;
+        };
+        if !matches!(words.as_slice(), [from, "dst", to, ..]
+            if from.parse::<IpAddr>() == Ok(src) && to.parse::<IpAddr>() == Ok(dst))
+            || field(&words, "if_id").and_then(number) != Some(if_id)
+            || field(&words, "proto") != Some("esp")
+            || field(&words, "mode") != Some("tunnel")
+            || (words.contains(&"dir") && field(&words, "dir") != Some(dir))
+            || words.contains(&"mark")
+        {
+            continue;
+        }
+        if observed.is_some() {
+            return Err("Ambiguous external ESP state".into());
+        }
+        observed = Some(Flow {
+            dir,
+            src,
+            dst,
+            inner_src,
+            inner_dst,
+            if_id,
+            reqid,
+            spi,
+            crypto: None,
+        });
+    }
+    observed.ok_or_else(|| "No matching external ESP state".into())
 }
 
 pub(super) fn cleanup_plan(
     check: &TunnelCheck,
     interface: &str,
 ) -> Result<Vec<Vec<String>>, String> {
-    Ok(Pair::new(check, interface)?
-        .inspect(&mut ip)?
-        .cleanup_plan())
+    let pair = Pair::new(check, interface)?;
+    let inventory = pair.inspect(&mut ip)?;
+    inventory.require_owner(true)?;
+    Ok(inventory.cleanup_plan())
 }
 
 pub(super) fn reconcile(
@@ -418,7 +524,13 @@ fn reconcile_with(
     details.insert("esp_state_repairs".into(), json!([]));
     // Inspect all five objects before any write, including on first provision.
     let inventory = pair.inspect(run)?;
+    if !inventory.missing.is_empty() {
+        details.insert("esp_drift".into(), json!(true));
+    }
     inventory.check_creation(check)?;
+    if repair {
+        inventory.require_owner(details.get("managed_tunnel_created") == Some(&json!(false)))?;
+    }
     let missing = inventory.missing;
     details.insert("esp_configuration_reused".into(), json!(missing.is_empty()));
     if missing.is_empty() {
@@ -429,6 +541,7 @@ fn reconcile_with(
     }
     let mut repairs = Vec::new();
     for (label, object) in missing {
+        esp_watchdog::attempting(details);
         object
             .add(run, batch)
             .map_err(|_| format!("Failed to add ESP {label} on {interface}"))?;
@@ -459,7 +572,7 @@ mod tests {
     }
 
     fn state(f: &Flow) -> String {
-        let algorithms = match &f.crypto {
+        let algorithms = match f.crypto.as_ref().unwrap() {
             EspStateCrypto::LegacyGcm { key } => format!("aead rfc4106(gcm(aes)) {key} 128"),
             EspStateCrypto::CbcHmacSha256 {
                 encryption_key,
@@ -503,6 +616,36 @@ mod tests {
             Ok(policy(&pair.inbound, "in")),
             Ok(policy(&pair.inbound, "fwd")),
         ]
+    }
+
+    #[test]
+    fn external_state_is_directional_and_cannot_be_written() {
+        let pair = Pair::new(&check(), "imtest0").unwrap();
+        let f = &pair.out;
+        let extract = |text: &str| {
+            observed_flow(text, "out", f.if_id, f.src, f.dst, f.inner_src, f.inner_dst)
+        };
+        let output = format!("{}{}", state(&pair.inbound), state(f));
+        let observed = extract(&output).unwrap();
+        assert!(observed.policy_matches(&policy(f, "out"), "out"));
+        assert!(Object::State(&observed)
+            .add(&mut |_| panic!(), &mut |_| panic!())
+            .is_err());
+        assert!(extract(&state(&pair.inbound)).is_err());
+        assert!(extract(&output.replace("proto esp", "proto ah")).is_err());
+        assert!(extract(&format!("{output}{output}")).is_err());
+    }
+
+    #[test]
+    fn link_identity_without_an_owned_association_cannot_authorize_writes() {
+        let pair = Pair::new(&check(), "imtest0").unwrap();
+        let mut replies = records(&pair);
+        replies[0] = Err(NO_STATE.into());
+        replies[1] = Err(NO_STATE.into());
+        let mut replies = replies.into_iter();
+        let inventory = pair.inspect(&mut |_| replies.next().unwrap()).unwrap();
+        assert!(inventory.require_owner(true).is_err());
+        assert!(inventory.require_owner(false).is_ok());
     }
 
     #[test]
