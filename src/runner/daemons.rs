@@ -357,6 +357,21 @@ fn owns_tun(pid: u32, interface: &str) -> bool {
     })
 }
 
+fn verify_running(check: &TunnelCheck, interface: &str) -> Result<(), String> {
+    let runtime = tunnel_runtime_registry().lock().unwrap_or_else(|p| p.into_inner())
+        .get(&check.id).cloned().ok_or("Overlay was retired during verification.")?;
+    let mut runtime = runtime.lock().map_err(|_| "Overlay runtime lock unavailable.")?;
+    let changed = "The overlay device no longer belongs to its helper. Check the daemon and interface name.";
+    if runtime.children.daemon.is_none() || runtime.fingerprint != tunnel_runtime_fingerprint(check)? {
+        return Err(changed.into());
+    }
+    let child = runtime.children.children.first_mut().ok_or(changed)?;
+    if !matches!(child.try_wait(), Ok(None)) || !owns_tun(child.id(), interface) {
+        return Err(changed.into());
+    }
+    Ok(())
+}
+
 fn configure(s: &Spec, a: &Adapter, child: &mut Child) -> Result<(), String> {
     let deadline = Instant::now() + Duration::from_secs(15);
     let mut assigned = false;
@@ -426,7 +441,6 @@ fn launch(check: &TunnelCheck, details: &mut BTreeMap<String, Value>) -> Result<
     configure(&s, a, &mut children.children[0])?;
     details.insert("managed_tunnel_mode".into(), json!(check.protocol.as_str()));
     details.insert("overlay_daemon".into(), json!(a.executable));
-    details.insert("overlay_device_verified".into(), json!(true));
     details.insert("mtu".into(), json!(s.mtu));
     details.insert("transport_port".into(), json!(s.port));
     if !(check.protocol == TunnelProtocol::Yggdrasil && !s.server) {
@@ -453,8 +467,12 @@ pub(super) fn run(
             }
             ensure_persistent_tunnel_runtime(check, &mut details, |d| launch(check, d))?;
             if details.get("managed_tunnel_reused") == Some(&json!(true)) {
+                // A helper may still be alive after an administrator renames
+                // its device and replaces it with a different interface.
+                verify_running(check, &interface)?;
                 RETRIES.lock().unwrap_or_else(|p| p.into_inner()).remove(&interface);
             }
+            details.insert("overlay_device_verified".into(), json!(true));
         }
         Ok::<_, String>(interface)
     });
@@ -600,6 +618,12 @@ mod tests {
         let index = read_trimmed("/sys/class/net/imtest0/ifindex".into()).unwrap();
         let before = read_interface_counters("imtest0").unwrap();
         verify(true);
+        let mut invalid = check.clone();
+        invalid.source_interface = Some("lo".into());
+        let result = run_tunnel(&invalid, &state, 1);
+        assert_eq!(result.status, CheckStatus::Down);
+        assert!(result.message.contains("Configured source interface lo is not selected"));
+        verify_running(&check, "imtest0").unwrap();
         let local = local.parse::<IpAddr>().unwrap();
         let remote = peer.parse::<IpAddr>().unwrap();
         let token = "SYNTHETIC-ISOLATED-OVERLAY-TEST-ONLY-2026";
@@ -624,13 +648,27 @@ mod tests {
         assert_eq!(index, read_trimmed("/sys/class/net/imtest0/ifindex".into()).unwrap());
         let after = read_interface_counters("imtest0").unwrap();
         assert!(after.tx_bytes > before.tx_bytes && after.rx_bytes > before.rx_bytes);
+        let barrier = |stage: &str| {
+            fs::write(dir.join(format!("{stage}-{side}")), "ready").unwrap();
+            wait(&format!("{stage}-{}", if side == "a" { "b" } else { "a" }));
+        };
+        let check_retired = || {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while Path::new("/sys/class/net/imtest0").exists() {
+                assert!(Instant::now() < deadline, "ephemeral overlay was not retired");
+                thread::sleep(Duration::from_millis(50));
+            }
+            assert!(CLAIMS.lock().unwrap().is_empty());
+        };
+        barrier("drained");
+        sync_tunnel_runtimes(&[]);
+        check_retired();
+        barrier("stopped");
+        verify(false);
+        assert_ne!(index, read_trimmed("/sys/class/net/imtest0/ifindex".into()).unwrap());
+        barrier("restarted");
         retire_tunnel_runtime(&check.id);
-        let deadline = Instant::now() + Duration::from_secs(3);
-        while Path::new("/sys/class/net/imtest0").exists() {
-            assert!(Instant::now() < deadline, "ephemeral overlay was not retired");
-            thread::sleep(Duration::from_millis(50));
-        }
-        assert!(CLAIMS.lock().unwrap().is_empty());
-        println!("OVERLAY {} {side} verified reuse, protected traffic and cleanup", protocol.as_str());
+        check_retired();
+        println!("OVERLAY {} {side} verified reuse, source rejection, traffic, restart and cleanup", protocol.as_str());
     }
 }
