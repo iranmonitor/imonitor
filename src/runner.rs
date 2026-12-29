@@ -2,6 +2,8 @@ mod esp_link;
 mod esp_state;
 mod esp_watchdog;
 mod esp_outer;
+mod daemons;
+pub(crate) use daemons::daemon_installed;
 
 use crate::config::{
     AgentConfig, CheckDefinition, DnsCheck, DnsRecordType, EspCipher, EspKeyDerivation, FtpCheck, IcmpCheck, IpVersion,
@@ -1585,6 +1587,10 @@ fn run_tunnel(
         details.insert("protocol_number".to_string(), json!(17));
     }
 
+    if check.protocol.is_daemon() {
+        return daemons::run(check, state, observed_at, started, details);
+    }
+
     if matches!(check.protocol, TunnelProtocol::Tun) {
         return run_tun_tunnel(check, state, interval_secs, observed_at, started, details);
     }
@@ -1620,6 +1626,9 @@ fn run_tunnel(
 }
 
 pub fn validate_tunnel_configuration(check: &TunnelCheck) -> Result<(), String> {
+    if check.auto_create_interface && check.protocol.is_daemon() {
+        daemons::validate(check)?;
+    }
     for interface in [check.interface.as_deref(), check.source_interface.as_deref()].into_iter().flatten() {
         if interface.is_empty() || interface.len() > 15 || !interface.bytes().all(|byte|
             byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.')) || interface == "." || interface == ".." {
@@ -4008,6 +4017,8 @@ fn evaluate_tunnel_interface(
 struct ManagedChildren {
     children: Vec<Child>,
     temp_paths: Vec<PathBuf>,
+    // Keep private configuration and exclusive claims until all children exit.
+    daemon: Option<daemons::Lease>,
 }
 
 impl ManagedChildren {
@@ -4054,7 +4065,7 @@ pub fn sync_tunnel_runtimes(checks: &[CheckDefinition]) {
     esp_watchdog::sync(checks);
     let active = checks.iter().filter_map(|definition| match definition {
         CheckDefinition::Tunnel(check) if check.auto_create_interface
-            && matches!(check.protocol, TunnelProtocol::Tun | TunnelProtocol::Ssh) => Some(check.id.as_str()),
+            && (check.protocol.is_daemon() || matches!(check.protocol, TunnelProtocol::Tun | TunnelProtocol::Ssh)) => Some(check.id.as_str()),
         _ => None,
     }).collect::<BTreeSet<_>>();
     let mut registry = tunnel_runtime_registry().lock().unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -5500,6 +5511,9 @@ fn build_managed_tunnel_plan(check: &TunnelCheck) -> Result<TunnelCreatePlan, St
             mode_label: "wireguard",
         }),
         TunnelProtocol::Tun => Err("TUN tunnel runtime is handled by socat/ptunnel".to_string()),
+        TunnelProtocol::Openvpn | TunnelProtocol::Fastd | TunnelProtocol::Nebula
+            | TunnelProtocol::Tinc | TunnelProtocol::Yggdrasil =>
+            Err("Managed overlay interfaces belong to their foreground daemon.".into()),
         TunnelProtocol::Ssh => Err("SSH tunnel runtime is handled by OpenSSH".to_string()),
         TunnelProtocol::ReverseSsh => {
             Err("Reverse SSH tunnel runtime is handled by a peer-initiated OpenSSH session".to_string())
@@ -5618,6 +5632,7 @@ fn routed_outer_source_label(check: &TunnelCheck) -> &'static str {
         TunnelProtocol::Tun => "TUN",
         TunnelProtocol::Ssh => "SSH",
         TunnelProtocol::ReverseSsh => "Reverse SSH",
+        protocol if protocol.is_daemon() => protocol.as_str(),
         _ => "GENEVE",
     }
 }

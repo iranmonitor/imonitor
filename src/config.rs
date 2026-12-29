@@ -95,6 +95,11 @@ pub enum TunnelProtocol {
     Tun,
     Ssh,
     ReverseSsh,
+    Openvpn,
+    Fastd,
+    Nebula,
+    Tinc,
+    Yggdrasil,
 }
 
 impl TunnelProtocol {
@@ -115,6 +120,11 @@ impl TunnelProtocol {
             "tun" | "icmp" => Self::Tun,
             "ssh" => Self::Ssh,
             "reverse_ssh" | "reverse-ssh" | "reverse ssh" => Self::ReverseSsh,
+            "openvpn" => Self::Openvpn,
+            "fastd" => Self::Fastd,
+            "nebula" => Self::Nebula,
+            "tinc" => Self::Tinc,
+            "yggdrasil" => Self::Yggdrasil,
             _ => return Err("Unknown tunnel protocol. Choose a supported tunnel mode.".to_string()),
         })
     }
@@ -136,6 +146,11 @@ impl TunnelProtocol {
             Self::Tun => "tun",
             Self::Ssh => "ssh",
             Self::ReverseSsh => "reverse_ssh",
+            Self::Openvpn => "openvpn",
+            Self::Fastd => "fastd",
+            Self::Nebula => "nebula",
+            Self::Tinc => "tinc",
+            Self::Yggdrasil => "yggdrasil",
         }
     }
 
@@ -156,11 +171,19 @@ impl TunnelProtocol {
             Self::Tun => 0,
             Self::Ssh => 6,
             Self::ReverseSsh => 6,
+            Self::Openvpn | Self::Fastd | Self::Nebula => 17,
+            Self::Yggdrasil => 6,
+            // Both TCP and UDP. Report the pair in the tunnel details.
+            Self::Tinc => 0,
         }
     }
 
+    pub fn is_daemon(self) -> bool {
+        matches!(self, Self::Openvpn | Self::Fastd | Self::Nebula | Self::Tinc | Self::Yggdrasil)
+    }
+
     pub fn is_interface_based(self) -> bool {
-        matches!(
+        self.is_daemon() || matches!(
             self,
             Self::Gre
                 | Self::Gretap
