@@ -46,3 +46,50 @@ inner peer only. Each payload count must fit inside the corresponding
 directional ESP byte delta, including overhead. The test independently
 recomputes Mbps from received bytes and measured time. Results describe only
 the guest's synthetic path and cannot establish production WAN performance.
+
+## Recorded two-boot acceptance
+
+Both runs passed on Alpine Linux 6.12.123-0-virt with iproute2 6.15.0, QEMU
+TCG, two vCPUs and 512 MiB RAM. The guest had no external NIC, host share or
+block disk. A guest-initiated reboot changed the Linux boot ID. On each boot
+BusyBox read and reloaded the same immutable interface fixture from the
+initramfs. Each run created new synthetic peers and random secrets.
+
+| Trial | First boot, ms | After reboot, ms | IP writes per trial |
+| --- | ---: | ---: | ---: |
+| Outer address loss, first / second monitor | 130 / 120 | 470 / 150 | 0 / 0 |
+| Preferred source loss, first / second monitor | 150 / 130 | 100 / 120 | 0 / 0 |
+| Missing outbound policy | 1630 | 1020 | 1 |
+| Missing inner route | 1310 | 1780 | 1 |
+| Link down and kernel-removed host route | 1330 | 1810 | 2 |
+| Lost inner address and route, wrong MTU | 1960 | 1440 | 3 |
+| Missing inbound CBC/HMAC association | 1870 | 1640 | 1 |
+| Observe only / unmanaged | 410 / 260 | 330 / 300 | 0 / 0 |
+| Hung inspection | 3080 | 3070 | 0 |
+| Silent peer | 4320 | 4280 | 0 |
+| Foreign interface | 700 | 640 | 0 |
+
+The control tunnel received 252 of 252 probes before reboot and 248 of 248
+after reboot. The recovered application exchange sent and received 8,192
+bytes per boot. The corresponding outgoing and incoming ESP packet counters
+advanced by 15 and 14 on the first boot, then 13 and 14 on the second.
+Every clean recheck recorded zero further repairs. The failed-repair limit,
+hung child and blocked reader tests passed on both boots.
+
+| Session | First upload / download, Mbps | Second upload / download, Mbps |
+| --- | ---: | ---: |
+| TCP v1 | 74.286 / 79.164 | 73.882 / 72.659 |
+| TCP v2 | 71.558 / 69.303 | 72.580 / 87.108 |
+| UDP v2, 4 Mbps cap | 3.996 / 3.996 | 3.998 / 3.992 |
+
+All four UDP measurements reported zero loss. Across these two one-second
+trials per direction, mean TCP v2 upload was 2.72% lower and mean download
+3.02% higher than v1. Both versions ran from the same build. Variance
+between runs, fixed test order within each boot, and emulation limit what
+can be inferred about changes in production throughput.
+
+This run covers IPv4 in namespaces. It does not exercise an installed service
+persisting across reboot, a production network manager, IPv6 XFRM, notification
+delivery or a WAN. The test executable and script SHA-256 digests were
+`464b3254761591e89b80a5131973034e7e951b499d170028140b615cf71ac173` and
+`ebe1cd9ae730047db244d4f60c8ecca979aaab3f59aaaae8a483d71b8a8aaa2c`.
