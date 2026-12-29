@@ -98,6 +98,7 @@ struct AppContext {
     state_file: PathBuf,
     branding_dir: PathBuf,
     runtime: Mutex<RuntimeState>,
+    check_edits: Mutex<BTreeMap<String, bool>>,
     live_metrics: Mutex<DashboardLiveState>,
     tunnel_diagnostics_jobs: Mutex<BTreeMap<String, AdminTunnelDiagnosticsLivePayload>>,
 }
@@ -793,6 +794,7 @@ fn serve_instance(args: AppArgs) -> Result<(), String> {
         db,
         state_file,
         branding_dir,
+        check_edits: Mutex::new(BTreeMap::new()),
         runtime: Mutex::new(RuntimeState {
             monitor_state,
             previous_cpu: None,
@@ -2137,7 +2139,7 @@ fn tunnel_speedtest_parameters(check: &TunnelCheck, bind_ip: Option<&str>) -> Re
 }
 
 fn build_tunnel_ping_args(check: &TunnelCheck, target: &str, count: u32) -> Vec<String> {
-    let timeout_secs = ((check.timeout_ms + 999) / 1000).max(1);
+    let timeout_secs = check.timeout_ms.clamp(1, 30_000).div_ceil(1000);
     let interface = check.interface.as_deref().or(check.source_interface.as_deref());
     let mut args = vec![
         "-n".to_string(),
@@ -2159,6 +2161,15 @@ fn build_tunnel_ping_args(check: &TunnelCheck, target: &str, count: u32) -> Vec<
     }
     args.push(target.to_string());
     args
+}
+
+fn run_bounded_tunnel_ping(check: &TunnelCheck, target: &str, count: u32) -> Result<String, String> {
+    if check.protocol == TunnelProtocol::Esp && check.interface.is_none() {
+        return Err("ESP diagnostics require a tunnel interface".into());
+    }
+    let args = build_tunnel_ping_args(check, target, count);
+    let budget = check.timeout_ms.clamp(1_000, 30_000) + u64::from(count.saturating_sub(1)) * 1000;
+    crate::guarded_ip::ping(&args.iter().map(String::as_str).collect::<Vec<_>>(), budget)
 }
 
 fn run_tunnel_ping_live_worker(
@@ -2185,16 +2196,10 @@ fn run_tunnel_ping_live_worker(
     let mut failed_samples = 0_u32;
 
     for sample_index in 0..TUNNEL_DIAGNOSTICS_PING_COUNT {
-        let output = Command::new("ping")
-            .args(build_tunnel_ping_args(check, target, 1))
-            .output();
-
-        let (summary, sample_latency_ms, sample_failed) = match output {
-            Ok(output) => {
-                let summary = merge_command_output(&output.stdout, &output.stderr);
+        let (summary, sample_latency_ms, sample_failed) = match run_bounded_tunnel_ping(check, target, 1) {
+            Ok(summary) => {
                 let (_, avg_latency_ms, _) = parse_ping_aggregate_latencies(&summary);
-                let sample_failed = !output.status.success() || avg_latency_ms.is_none();
-                (summary, avg_latency_ms, sample_failed)
+                (summary, avg_latency_ms, avg_latency_ms.is_none())
             }
             Err(error) => (
                 format!("failed to run ping: {error}"),
@@ -2320,11 +2325,8 @@ fn run_tunnel_ping_average(check: &TunnelCheck) -> AdminTunnelPingSummary {
         };
     };
 
-    let output = match Command::new("ping")
-        .args(build_tunnel_ping_args(check, target, TUNNEL_DIAGNOSTICS_PING_COUNT))
-        .output()
-    {
-        Ok(output) => output,
+    let summary = match run_bounded_tunnel_ping(check, target, TUNNEL_DIAGNOSTICS_PING_COUNT) {
+        Ok(summary) => summary,
         Err(error) => {
             return AdminTunnelPingSummary {
                 avg_latency_ms: None,
@@ -2338,14 +2340,9 @@ fn run_tunnel_ping_average(check: &TunnelCheck) -> AdminTunnelPingSummary {
         }
     };
 
-    let summary = merge_command_output(&output.stdout, &output.stderr);
     let (min_latency_ms, avg_latency_ms, max_latency_ms) = parse_ping_aggregate_latencies(&summary);
     let packet_loss_percent = parse_ping_packet_loss(&summary);
-    let error = if output.status.success() {
-        None
-    } else {
-        Some(format!("ping failed: {}", truncate_text(first_non_empty_line(&summary), 220)))
-    };
+    let error = avg_latency_ms.is_none().then(|| "No usable ping samples".to_string());
 
     AdminTunnelPingSummary {
         avg_latency_ms,
@@ -2393,20 +2390,13 @@ fn resolve_tunnel_bind_ip(check: &TunnelCheck) -> Option<String> {
     }
 
     let interface = check.interface.as_deref()?;
-    let output = Command::new("ip")
-        .args(["-o", "addr", "show", "dev", interface])
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
+    let stdout = crate::guarded_ip::run(&["-o", "addr", "show", "dev", interface]).ok()?;
 
     let target_family = check
         .inner_probe
         .as_deref()
         .and_then(|value| value.trim().parse::<IpAddr>().ok())
         .map(|value| if value.is_ipv6() { "inet6" } else { "inet" });
-    let stdout = String::from_utf8_lossy(&output.stdout);
     let mut fallback = None;
 
     for line in stdout.lines() {
@@ -2475,18 +2465,6 @@ fn parse_ping_packet_loss(text: &str) -> Option<f64> {
         }
     }
     None
-}
-
-fn merge_command_output(stdout: &[u8], stderr: &[u8]) -> String {
-    let stdout_text = String::from_utf8_lossy(stdout).trim().to_string();
-    let stderr_text = String::from_utf8_lossy(stderr).trim().to_string();
-    if stdout_text.is_empty() {
-        stderr_text
-    } else if stderr_text.is_empty() {
-        stdout_text
-    } else {
-        format!("{stdout_text}\n{stderr_text}")
-    }
 }
 
 fn first_non_empty_line(text: &str) -> &str {
@@ -3106,6 +3084,64 @@ fn handle_admin_self_update(request: Request) -> Response {
     redirect_with_flash(&request, AdminSection::Settings.path(), "update_started")
 }
 
+// Reserve only the IDs being edited. A true value suspends that ESP check
+// between the last running snapshot and the commit of its replacement.
+struct CheckEdit<'a> {
+    context: &'a AppContext,
+    original: &'a str,
+    target: &'a str,
+}
+
+impl<'a> CheckEdit<'a> {
+    fn begin(context: &'a AppContext, original: &'a str, target: &'a str) -> Result<Self, String> {
+        let mut edits = context.check_edits.lock().map_err(|_| "Failed to lock monitor edits")?;
+        if edits.contains_key(original) || edits.contains_key(target) {
+            return Err("This monitor is already being edited. Please retry.".into());
+        }
+        edits.insert(original.into(), false);
+        edits.insert(target.into(), false);
+        Ok(Self { context, original, target })
+    }
+
+    fn suspend_esp(&self, previous: &MonitorCheckRow) -> Result<(), String> {
+        // Drain any admitted cycle first. Neither lock is held during ip work.
+        {
+            let _runtime = self.context.runtime.lock().map_err(|_| "Failed to lock runtime state")?;
+            let mut edits = self.context.check_edits.lock().map_err(|_| "Failed to lock monitor edits")?;
+            edits.insert(self.original.into(), true);
+        }
+        if !self.context.db.get_check(self.original)?.is_some_and(|row|
+            row.check_json == previous.check_json && row.enabled == previous.enabled)
+        {
+            return Err("The ESP monitor changed during this edit. Reload and try again.".into());
+        }
+        Ok(())
+    }
+}
+
+impl Drop for CheckEdit<'_> {
+    fn drop(&mut self) {
+        let mut edits = self.context.check_edits.lock().unwrap_or_else(|err| err.into_inner());
+        edits.remove(self.original);
+        edits.remove(self.target);
+    }
+}
+
+// Older editors may omit either switch. Only an explicit edit can enable management or repairs.
+fn preserve_esp_watchdog(request: &Request, previous: &CheckDefinition, next: &mut CheckDefinition) {
+    let (CheckDefinition::Tunnel(old), CheckDefinition::Tunnel(new)) = (previous, next) else { return };
+    if old.protocol != TunnelProtocol::Esp || new.protocol != TunnelProtocol::Esp { return; }
+    let json_input = request.form_value("check_json").trim();
+    let json = serde_json::from_str::<Value>(json_input).ok();
+    let supplied = |field: &str| if json_input.is_empty() {
+        request.form.contains_key(field)
+    } else {
+        json.as_ref().is_some_and(|v| v.get(field).is_some())
+    };
+    if !supplied("auto_create_interface") { new.auto_create_interface = old.auto_create_interface; }
+    if !supplied("esp_watchdog") { new.esp_watchdog = old.esp_watchdog; }
+}
+
 fn handle_check_save(context: &Arc<AppContext>, _settings: AppSettings, request: Request) -> Response {
     let return_section = if request.form_value("kind").trim() == "tunnel" || request.form_value("return_section") == "tunnels" { AdminSection::Tunnels } else { AdminSection::Monitors };
     let label = request.form_value("label").trim();
@@ -3114,7 +3150,7 @@ fn handle_check_save(context: &Arc<AppContext>, _settings: AppSettings, request:
     }
 
     let check_json_input = request.form_value("check_json").trim();
-    let definition = if check_json_input.is_empty() {
+    let mut definition = if check_json_input.is_empty() {
         match build_check_definition_from_form(&request) {
             Ok(definition) => definition,
             Err(error) => {
@@ -3136,6 +3172,41 @@ fn handle_check_save(context: &Arc<AppContext>, _settings: AppSettings, request:
     let return_section = if matches!(definition, CheckDefinition::Tunnel(_)) { AdminSection::Tunnels } else { AdminSection::Monitors };
     let check_id = definition.id().to_string();
     let kind = definition.kind_name().to_string();
+    let original_check_id = request.form_value("original_check_id").trim();
+    let lookup_id = if original_check_id.is_empty() { check_id.as_str() } else { original_check_id };
+    let edit = match CheckEdit::begin(context, lookup_id, &check_id) {
+        Ok(edit) => edit,
+        Err(error) => return redirect_with_flash(&request, return_section.path(), &error),
+    };
+    if lookup_id != check_id {
+        match context.db.get_check(&check_id) {
+            Ok(None) => {}
+            Ok(Some(_)) => return redirect_with_flash(&request, return_section.path(), "The target monitor ID already exists."),
+            Err(error) => return redirect_with_flash(&request, return_section.path(), &error),
+        }
+    }
+    let replaced_check_row = match context.db.get_check(lookup_id) {
+        Ok(row) => row,
+        Err(error) => return redirect_with_flash(&request, return_section.path(), &error),
+    };
+    let previous = match replaced_check_row.as_ref().map(load_stored_check_definition).transpose() {
+        Ok(previous) => previous,
+        Err(error) => return redirect_with_flash(&request, return_section.path(), &error),
+    };
+    if let Some(existing) = previous.as_ref() {
+        preserve_esp_watchdog(&request, existing, &mut definition);
+    }
+    // Validate the effective settings, including flags inherited from old clients,
+    // before retiring any working interface.
+    if let CheckDefinition::Tunnel(check) = &definition {
+        if check_json_input.is_empty() || check.protocol == TunnelProtocol::Esp {
+            if let Err(error) = runner::validate_tunnel_configuration(check)
+                .and_then(|_| validate_tunnel_speedtest(check))
+            {
+                return redirect_with_flash(&request, return_section.path(), &error);
+            }
+        }
+    }
     let check_json = match serde_json::to_string_pretty(&definition) {
         Ok(json_text) => json_text,
         Err(error) => {
@@ -3147,17 +3218,6 @@ fn handle_check_save(context: &Arc<AppContext>, _settings: AppSettings, request:
         }
     };
 
-    let original_check_id = request.form_value("original_check_id").trim();
-    let replaced_check_row = if !original_check_id.is_empty() {
-        let lookup_id = if original_check_id == check_id {
-            check_id.as_str()
-        } else {
-            original_check_id
-        };
-        context.db.get_check(lookup_id).ok().flatten()
-    } else {
-        context.db.get_check(&check_id).ok().flatten()
-    };
     let (display_group, group_logo_url, group_logo_shape, created_at_unix) =
         if let Some(existing_row) = replaced_check_row.as_ref() {
             (
@@ -3174,7 +3234,7 @@ fn handle_check_save(context: &Arc<AppContext>, _settings: AppSettings, request:
         check_id: check_id.clone(),
         label: label.to_string(),
         kind,
-        enabled: parse_form_bool(&request, "enabled", true),
+        enabled: parse_form_bool(&request, "enabled", replaced_check_row.as_ref().map_or(true, |old| old.enabled)),
         public_visible: parse_form_bool(&request, "public_visible", true),
         display_group,
         group_logo_url,
@@ -3183,33 +3243,37 @@ fn handle_check_save(context: &Arc<AppContext>, _settings: AppSettings, request:
         created_at_unix,
         updated_at_unix: db::unix_now(),
     };
-    if let Some(existing_row) = replaced_check_row.as_ref() {
-        match load_stored_check_definition(existing_row) {
-            Ok(existing_definition) => {
-                if let Err(error) = validate_legacy_esp_resource_edit(&existing_definition, &definition, row.enabled) {
+    let mut retire_runtime = !row.enabled || !original_check_id.is_empty() && original_check_id != check_id;
+    if let Some(existing) = previous.as_ref() {
+        if let Err(error) = validate_legacy_esp_resource_edit(existing, &definition, row.enabled) {
+            return redirect_with_flash(&request, return_section.path(), &error);
+        }
+        let cleanup = should_cleanup_previous_resources(existing, &definition);
+        let observing = matches!(&definition, CheckDefinition::Tunnel(new) if observes_esp(new));
+        if let (CheckDefinition::Tunnel(old), Some(previous_row)) = (existing, replaced_check_row.as_ref()) {
+            if old.protocol == TunnelProtocol::Esp && !observes_esp(old) && (cleanup || observing || retire_runtime) {
+                if let Err(error) = edit.suspend_esp(previous_row) {
                     return redirect_with_flash(&request, return_section.path(), &error);
                 }
-                if should_cleanup_previous_resources(&existing_definition, &definition) {
-                    if let Err(error) = cleanup_check_resources(context, &existing_definition) {
-                        return redirect_with_flash(&request, return_section.path(), &error);
-                    }
-                }
-            }
-            Err(error) => {
-                return redirect_with_flash(&request, return_section.path(), &error);
             }
         }
+        if cleanup {
+            if let Err(error) = cleanup_check_resources(context, existing) {
+                return redirect_with_flash(&request, return_section.path(), &error);
+            }
+            retire_runtime = true;
+        }
     }
-    let retire_runtime = !row.enabled || original_check_id != "" && original_check_id != check_id
-        || replaced_check_row.as_ref().and_then(|row| load_stored_check_definition(row).ok())
-            .is_some_and(|previous| should_cleanup_previous_resources(&previous, &definition));
     match context.db.upsert_check(&row) {
         Ok(_) => {
             invalidate_check_runtime(context, &check_id, retire_runtime);
             if !original_check_id.is_empty() && original_check_id != check_id {
                 invalidate_check_runtime(context, original_check_id, true);
-                let _ = context.db.delete_check(original_check_id);
+                if let Err(error) = context.db.delete_check(original_check_id) {
+                    return redirect_with_flash(&request, return_section.path(), &error);
+                }
             }
+            drop(edit);
             if let Err(error) = ensure_local_speedtest_servers(context) {
                 eprintln!("native speed-test helper warning: {error}");
             }
@@ -3222,6 +3286,10 @@ fn handle_check_save(context: &Arc<AppContext>, _settings: AppSettings, request:
 fn handle_check_delete(context: &Arc<AppContext>, request: Request) -> Response {
     let mut return_section = if request.form_value("return_section") == "tunnels" { AdminSection::Tunnels } else { AdminSection::Monitors };
     let check_id = request.form_value("check_id").trim().to_string();
+    let edit = match CheckEdit::begin(context, &check_id, &check_id) {
+        Ok(edit) => edit,
+        Err(error) => return redirect_with_flash(&request, return_section.path(), &error),
+    };
     let existing = match context.db.get_check(&check_id) {
         Ok(row) => row,
         Err(error) => {
@@ -3234,13 +3302,25 @@ fn handle_check_delete(context: &Arc<AppContext>, request: Request) -> Response 
     if matches!(cleanup_definition, Some(CheckDefinition::Tunnel(_))) {
         return_section = AdminSection::Tunnels;
     }
+    // Keep the saved ownership information available for retry on a failed
+    // inspection or removal. An observer can always be deleted read-only.
+    let owned_esp = matches!(&cleanup_definition, Some(CheckDefinition::Tunnel(check))
+        if check.protocol == TunnelProtocol::Esp && !observes_esp(check));
+    if owned_esp {
+        if let (Some(row), Some(definition)) = (&existing, &cleanup_definition) {
+            if let Err(error) = edit.suspend_esp(row).and_then(|_| cleanup_check_resources(context, definition)) {
+                return redirect_with_flash(&request, return_section.path(), &error);
+            }
+        }
+    }
     match context.db.delete_check(&check_id) {
         Ok(_) => {
             invalidate_check_runtime(context, &check_id, true);
+            drop(edit);
             if let Err(error) = ensure_local_speedtest_servers(context) {
                 eprintln!("native speed-test helper warning: {error}");
             }
-            if let Some(definition) = cleanup_definition.as_ref() {
+            if let Some(definition) = cleanup_definition.as_ref().filter(|_| !owned_esp) {
                 if let Err(error) = cleanup_check_resources(context, definition) {
                     return redirect_with_flash(&request, return_section.path(), &error);
                 }
@@ -3579,87 +3659,72 @@ fn cleanup_check_resources(context: &Arc<AppContext>, definition: &CheckDefiniti
 }
 
 fn cleanup_tunnel_resources(context: &Arc<AppContext>, check: &TunnelCheck) -> Result<(), String> {
-    // Monitor-only checks never own the system interfaces, policies, or ports.
-    if check.auto_create_interface {
-        if let Some(interface) = check.interface.as_deref() {
-            if !managed_interface_is_shared(context, check)? {
-                if !managed_protocol_resources_are_shared(context, check)? {
-                    cleanup_protocol_specific_tunnel_state(check)?;
+    // Observers never own a device, even when a previously managed ESP
+    // interface is still present after automatic repair has been turned off.
+    if check.auto_create_interface && !observes_esp(check) {
+        if let Some(interface) = check.interface.as_deref().filter(|name| !name.trim().is_empty()) {
+            let shared = shared_tunnel_resources(check, &context.db.list_checks()?)?;
+            if !shared.interface && check.protocol == TunnelProtocol::Esp && !shared.protocol {
+                runner::with_esp_cleanup(check, |commands| {
+                    let shared = shared_tunnel_resources(check, &context.db.list_checks()?)?;
+                    if shared.interface || shared.protocol { return Ok(()); }
+                    remove_owned_esp(interface, commands, crate::guarded_ip::run)
+                })?;
+            } else if !shared.interface && check.protocol != TunnelProtocol::Esp {
+                if !shared.protocol {
+                    cleanup_l2tp_objects(check)?;
+                    cleanup_encap_receive_port(check)?;
                 }
-                match run_command_status("ip", &["link", "delete", "dev", interface]) {
-                    Ok(()) => {}
-                    Err(error)
-                        if error.contains("Cannot find device")
-                            || error.contains("does not exist") => {}
-                    Err(error) => {
-                        return Err(format!(
-                            "failed to remove tunnel interface {interface}: {error}"
-                        ))
-                    }
-                }
+                remove_tunnel_link(interface, crate::guarded_ip::run)?;
             }
         }
     }
-    clear_tunnel_counter_state(context, &check.id)?;
-    Ok(())
+    clear_tunnel_counter_state(context, &check.id)
 }
 
-fn managed_protocol_resources_are_shared(context: &Arc<AppContext>, check: &TunnelCheck) -> Result<bool, String> {
-    for row in context.db.list_checks()? {
+fn observes_esp(check: &TunnelCheck) -> bool {
+    check.protocol == TunnelProtocol::Esp && (!check.auto_create_interface || !check.esp_watchdog)
+}
+
+#[derive(Default)]
+struct SharedTunnelResources {
+    interface: bool,
+    protocol: bool,
+}
+
+fn shared_tunnel_resources(check: &TunnelCheck, rows: &[MonitorCheckRow]) -> Result<SharedTunnelResources, String> {
+    let mut shared = SharedTunnelResources::default();
+    for row in rows {
         if row.check_id == check.id { continue; }
-        let Ok(CheckDefinition::Tunnel(other)) = load_stored_check_definition(&row) else { continue; };
-        if !other.auto_create_interface || other.interface.is_none() || other.protocol != check.protocol { continue; }
-        let shared = match check.protocol {
+        // A disabled or observation-only check may still depend on this link.
+        // If a stored tunnel cannot be inspected, do not assume exclusive use.
+        let CheckDefinition::Tunnel(other) = load_stored_check_definition(row)? else { continue };
+        shared.interface |= [other.interface.as_deref(), other.source_interface.as_deref()]
+            .into_iter().flatten().any(|name| Some(name.trim()) == check.interface.as_deref().map(str::trim));
+        if other.protocol != check.protocol { continue; }
+        shared.protocol |= match check.protocol {
             TunnelProtocol::Encap => other.transport_port.unwrap_or(5555) == check.transport_port.unwrap_or(5555),
             TunnelProtocol::L2tp => other.l2tp_tunnel_id.unwrap_or(1) == check.l2tp_tunnel_id.unwrap_or(1),
-            TunnelProtocol::Esp => resolve_cleanup_xfrm_if_id(&other) == resolve_cleanup_xfrm_if_id(check),
+            TunnelProtocol::Esp => runner::resolve_xfrm_if_id(&other) == runner::resolve_xfrm_if_id(check),
             _ => false,
         };
-        if shared { return Ok(true); }
     }
-    Ok(false)
+    Ok(shared)
 }
 
-fn cleanup_protocol_specific_tunnel_state(check: &TunnelCheck) -> Result<(), String> {
-    cleanup_esp_objects(check)?;
-    cleanup_l2tp_objects(check)?;
-    cleanup_encap_receive_port(check)?;
-    Ok(())
-}
-
-fn managed_interface_is_shared(context: &Arc<AppContext>, check: &TunnelCheck) -> Result<bool, String> {
-    let interface = match check.interface.as_deref() {
-        Some(interface) if !interface.trim().is_empty() => interface.trim(),
-        _ => return Ok(false),
-    };
-    let rows = context.db.list_checks()?;
-    for row in rows {
-        if row.check_id == check.id {
-            continue;
-        }
-        let definition = match load_stored_check_definition(&row) {
-            Ok(definition) => definition,
-            Err(_) => continue,
-        };
-        let other = match definition {
-            CheckDefinition::Tunnel(other) => other,
-            _ => continue,
-        };
-        if other.auto_create_interface
-            && other
-                .interface
-                .as_deref()
-                .map(|candidate| candidate.trim() == interface)
-                .unwrap_or(false)
-        {
-            return Ok(true);
-        }
+fn remove_tunnel_link(interface: &str, mut run: impl FnMut(&[&str]) -> Result<String, String>) -> Result<(), String> {
+    match run(&["link", "delete", "dev", interface]) {
+        Ok(_) => Ok(()),
+        Err(error) if error.trim() == format!("Cannot find device \"{interface}\"")
+            || error.trim() == format!("Device \"{interface}\" does not exist.") => Ok(()),
+        Err(error) => Err(format!("failed to remove tunnel interface {interface}: {error}")),
     }
-    Ok(false)
 }
 
 fn should_cleanup_previous_resources(previous: &CheckDefinition, next: &CheckDefinition) -> bool {
     match (previous, next) {
+        (CheckDefinition::Tunnel(old), _) if observes_esp(old) => false,
+        (_, CheckDefinition::Tunnel(new)) if observes_esp(new) => false,
         (CheckDefinition::Tunnel(previous), CheckDefinition::Tunnel(next)) => {
             managed_tunnel_resource_signature(previous)
                 != managed_tunnel_resource_signature(next)
@@ -3671,7 +3736,7 @@ fn should_cleanup_previous_resources(previous: &CheckDefinition, next: &CheckDef
 
 fn validate_legacy_esp_resource_edit(previous: &CheckDefinition, next: &CheckDefinition, next_enabled: bool) -> Result<(), String> {
     let (CheckDefinition::Tunnel(previous_tunnel), CheckDefinition::Tunnel(next_tunnel)) = (previous, next) else { return Ok(()); };
-    let remains_managed_gcm = next_enabled && previous_tunnel.auto_create_interface && next_tunnel.auto_create_interface
+    let remains_managed_gcm = next_enabled && !observes_esp(previous_tunnel) && !observes_esp(next_tunnel)
         && previous_tunnel.protocol == TunnelProtocol::Esp && next_tunnel.protocol == TunnelProtocol::Esp
         && previous_tunnel.esp_cipher == crate::config::EspCipher::LegacyAesGcm
         && next_tunnel.esp_cipher == crate::config::EspCipher::LegacyAesGcm;
@@ -3737,10 +3802,10 @@ fn cleanup_l2tp_objects(check: &TunnelCheck) -> Result<(), String> {
         "session_id",
         session_id.as_str(),
     ];
-    let _ = run_command_status("ip", &session_args);
+    let _ = crate::guarded_ip::run(&session_args);
 
     let tunnel_args = ["l2tp", "del", "tunnel", "tunnel_id", tunnel_id.as_str()];
-    let _ = run_command_status("ip", &tunnel_args);
+    let _ = crate::guarded_ip::run(&tunnel_args);
     Ok(())
 }
 
@@ -3751,8 +3816,8 @@ fn cleanup_encap_receive_port(check: &TunnelCheck) -> Result<(), String> {
 
     let port = check.transport_port.unwrap_or(5555).to_string();
     let args = ["fou", "del", "port", port.as_str(), "gue"];
-    match run_command_status("ip", &args) {
-        Ok(()) => Ok(()),
+    match crate::guarded_ip::run(&args) {
+        Ok(_) => Ok(()),
         Err(error)
             if error.contains("No such file")
                 || error.contains("does not exist")
@@ -3765,206 +3830,18 @@ fn cleanup_encap_receive_port(check: &TunnelCheck) -> Result<(), String> {
     }
 }
 
-fn cleanup_esp_objects(check: &TunnelCheck) -> Result<(), String> {
-    if !matches!(check.protocol, TunnelProtocol::Esp) {
-        return Ok(());
-    }
-
-    let Some(local_inner) = resolve_esp_inner_local_ip(check) else {
-        return Ok(());
-    };
-    let Some(remote_inner) = check.inner_probe.as_deref().map(str::trim).filter(|value| !value.is_empty()) else {
-        return Ok(());
-    };
-    let Some(remote_outer) = check.outer_remote.as_deref().map(str::trim).filter(|value| !value.is_empty()) else {
-        return Ok(());
-    };
-    let Some(local_outer) = resolve_cleanup_local_outer(check) else {
-        return Ok(());
-    };
-
-    let if_id = resolve_cleanup_xfrm_if_id(check);
-    let reqid = ((stable_positive_u32(&format!("reqid|esp|{local_inner}|{remote_inner}")) & 0xffff).max(1)) as u32;
-    let outbound_spi =
-        (stable_positive_u32(&format!("spi|out|{local_outer}|{remote_outer}|{if_id:x}")) & 0x0fff_ffff)
-            .max(0x100);
-    let inbound_spi =
-        (stable_positive_u32(&format!("spi|out|{remote_outer}|{local_outer}|{if_id:x}")) & 0x0fff_ffff)
-            .max(0x100);
-    let local_selector = host_selector(local_inner.as_str());
-    let remote_selector = host_selector(remote_inner);
-
-    let cleanup_commands: Vec<Vec<String>> = vec![
-        vec![
-            "xfrm".to_string(),
-            "policy".to_string(),
-            "delete".to_string(),
-            "dir".to_string(),
-            "out".to_string(),
-            "if_id".to_string(),
-            format!("0x{if_id:x}"),
-            "src".to_string(),
-            local_selector.clone(),
-            "dst".to_string(),
-            remote_selector.clone(),
-        ],
-        vec![
-            "xfrm".to_string(),
-            "policy".to_string(),
-            "delete".to_string(),
-            "dir".to_string(),
-            "in".to_string(),
-            "if_id".to_string(),
-            format!("0x{if_id:x}"),
-            "src".to_string(),
-            remote_selector.clone(),
-            "dst".to_string(),
-            local_selector.clone(),
-        ],
-        vec![
-            "xfrm".to_string(),
-            "policy".to_string(),
-            "delete".to_string(),
-            "dir".to_string(),
-            "fwd".to_string(),
-            "if_id".to_string(),
-            format!("0x{if_id:x}"),
-            "src".to_string(),
-            remote_selector.clone(),
-            "dst".to_string(),
-            local_selector.clone(),
-        ],
-        vec![
-            "xfrm".to_string(),
-            "state".to_string(),
-            "delete".to_string(),
-            "src".to_string(),
-            local_outer.clone(),
-            "dst".to_string(),
-            remote_outer.to_string(),
-            "proto".to_string(),
-            "esp".to_string(),
-            "spi".to_string(),
-            format!("0x{outbound_spi:x}"),
-        ],
-        vec![
-            "xfrm".to_string(),
-            "state".to_string(),
-            "delete".to_string(),
-            "src".to_string(),
-            remote_outer.to_string(),
-            "dst".to_string(),
-            local_outer.clone(),
-            "proto".to_string(),
-            "esp".to_string(),
-            "spi".to_string(),
-            format!("0x{inbound_spi:x}"),
-        ],
-    ];
-
-    for command in cleanup_commands {
+// These keyless selectors come directly from the successful ownership audit.
+fn remove_owned_esp(
+    interface: &str,
+    commands: Vec<Vec<String>>,
+    mut run: impl FnMut(&[&str]) -> Result<String, String>,
+) -> Result<(), String> {
+    for command in commands {
         let args = command.iter().map(String::as_str).collect::<Vec<_>>();
-        let _ = run_command_status("ip", &args);
+        // Keep the link available for inspection and retry on any failure.
+        run(&args).map_err(|_| format!("Failed to remove an owned ESP object on {interface}"))?;
     }
-    let _ = reqid;
-    Ok(())
-}
-
-fn resolve_esp_inner_local_ip(check: &TunnelCheck) -> Option<String> {
-    if let Some(cidr) = check.inner_local_cidr.as_deref() {
-        return extract_ip_from_cidr(cidr);
-    }
-    if let Some(inner_probe) = check.inner_probe.as_deref() {
-        return derive_complementary_point_to_point_ip(inner_probe);
-    }
-    None
-}
-
-fn derive_complementary_point_to_point_ip(value: &str) -> Option<String> {
-    let trimmed = value.trim();
-    if let Ok(ipv4) = trimmed.parse::<std::net::Ipv4Addr>() {
-        let raw = u32::from(ipv4);
-        let network = raw & !0b11;
-        let host_a = network + 1;
-        let host_b = network + 2;
-        if raw == host_a {
-            return Some(std::net::Ipv4Addr::from(host_b).to_string());
-        }
-        if raw == host_b {
-            return Some(std::net::Ipv4Addr::from(host_a).to_string());
-        }
-    }
-    if let Ok(ipv6) = trimmed.parse::<std::net::Ipv6Addr>() {
-        let raw = u128::from(ipv6);
-        let sibling = if raw & 1 == 0 {
-            raw.saturating_add(1)
-        } else {
-            raw.saturating_sub(1)
-        };
-        return Some(std::net::Ipv6Addr::from(sibling).to_string());
-    }
-    None
-}
-
-fn resolve_cleanup_local_outer(check: &TunnelCheck) -> Option<String> {
-    if let Some(local_outer) = check.local_outer.as_deref().map(str::trim).filter(|value| !value.is_empty()) {
-        return Some(local_outer.to_string());
-    }
-    let remote_outer = check.outer_remote.as_deref()?.trim();
-    if remote_outer.is_empty() {
-        return None;
-    }
-    let output = Command::new("ip")
-        .args(["-o", "route", "get", remote_outer])
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let text = String::from_utf8_lossy(&output.stdout);
-    for line in text.lines() {
-        let parts = line.split_whitespace().collect::<Vec<_>>();
-        for window in parts.windows(2) {
-            if window[0] == "src" && !window[1].trim().is_empty() {
-                return Some(window[1].trim().to_string());
-            }
-        }
-    }
-    None
-}
-
-fn resolve_cleanup_xfrm_if_id(check: &TunnelCheck) -> u32 {
-    if let Some(raw) = check.tunnel_key.as_deref() {
-        let trimmed = raw.trim();
-        if let Some(hex) = trimmed.strip_prefix("0x").or_else(|| trimmed.strip_prefix("0X")) {
-            if let Ok(value) = u32::from_str_radix(hex, 16) {
-                return value;
-            }
-        }
-        if let Ok(value) = trimmed.parse::<u32>() {
-            return value;
-        }
-    }
-    let seed = if let (Some(local_inner), Some(remote_inner)) = (
-        resolve_esp_inner_local_ip(check),
-        check.inner_probe.as_deref().map(str::trim).filter(|value| !value.is_empty()),
-    ) {
-        match normalize_ip_pair(&local_inner, remote_inner) {
-            Some((first, second)) => format!("esp|{first}|{second}"),
-            None => check.id.clone(),
-        }
-    } else {
-        check.id.clone()
-    };
-    stable_positive_u32(&seed)
-}
-
-fn host_selector(value: &str) -> String {
-    if value.contains(':') {
-        format!("{value}/128")
-    } else {
-        format!("{value}/32")
-    }
+    remove_tunnel_link(interface, run)
 }
 
 fn clear_tunnel_counter_state(context: &Arc<AppContext>, check_id: &str) -> Result<(), String> {
@@ -3977,21 +3854,6 @@ fn clear_tunnel_counter_state(context: &Arc<AppContext>, check_id: &str) -> Resu
     };
     runtime.monitor_state.tunnel_counters.remove(check_id);
     save_persisted_state(&context.state_file, &runtime.monitor_state)
-}
-
-fn run_command_status(command: &str, args: &[&str]) -> Result<(), String> {
-    let output = Command::new(command)
-        .args(args)
-        .output()
-        .map_err(|error| format!("failed to execute {command}: {error}"))?;
-    if output.status.success() {
-        Ok(())
-    } else {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        let message = if !stderr.is_empty() { stderr } else { stdout };
-        Err(message)
-    }
 }
 
 fn handle_traffic_watcher_save(context: &Arc<AppContext>, request: Request) -> Response {
@@ -5895,20 +5757,24 @@ fn push_latest_public_summary(history: &mut Vec<HistoryPoint>, summary: &Snapsho
 
 fn run_monitor_cycle(context: &Arc<AppContext>) -> Result<u64, String> {
     let settings = context.db.load_settings()?;
-    let rows = context.db.list_checks()?;
-    let filtered_rows = effective_checks(&rows);
-    let check_labels = filtered_rows
-        .iter()
-        .map(|row| (row.check_id.clone(), row.label.clone()))
-        .collect::<BTreeMap<_, _>>();
-    let definitions = load_check_definitions(&filtered_rows)?;
-    let cycle_interval_secs = min_check_interval_secs(&definitions);
-
-    let snapshot = {
+    let (snapshot, check_labels, cycle_interval_secs) = {
         let mut runtime = context
             .runtime
             .lock()
             .map_err(|_| "failed to lock runtime state".to_string())?;
+        // Load the current enabled definitions only after admission. A queued
+        // cycle must not restore a removed tunnel from a stale snapshot.
+        let mut filtered_rows = effective_checks(&context.db.list_checks()?);
+        {
+            let edits = context.check_edits.lock().map_err(|_| "Failed to lock monitor edits")?;
+            filtered_rows.retain(|row| edits.get(&row.check_id) != Some(&true));
+        }
+        let check_labels = filtered_rows
+            .iter()
+            .map(|row| (row.check_id.clone(), row.label.clone()))
+            .collect::<BTreeMap<_, _>>();
+        let definitions = load_check_definitions(&filtered_rows)?;
+        let cycle_interval_secs = min_check_interval_secs(&definitions);
         let agent_snapshot = runner::run_cycle(
             &crate::config::AgentConfig {
                 agent_id: settings.agent_id.clone(),
@@ -5921,7 +5787,7 @@ fn run_monitor_cycle(context: &Arc<AppContext>) -> Result<u64, String> {
             &mut runtime.monitor_state,
         );
         save_persisted_state(&context.state_file, &runtime.monitor_state)?;
-        agent_snapshot
+        (agent_snapshot, check_labels, cycle_interval_secs)
     };
     // Interfaces may have been created during this cycle. Retry binding native
     // peer endpoints, and retire listeners for disabled/deleted tunnel monitors.
@@ -8044,6 +7910,14 @@ fn build_check_definition_from_form(request: &Request) -> Result<CheckDefinition
                     "legacy_aes_gcm" => crate::config::EspCipher::LegacyAesGcm,
                     _ => return Err("Unknown ESP cipher. Choose aes_cbc_hmac_sha256 or preserve legacy_aes_gcm.".to_string()),
                 },
+                esp_watchdog: match request.form.get("esp_watchdog") {
+                    None => true,
+                    Some(value) => match value.trim().to_ascii_lowercase().as_str() {
+                        "1" | "true" | "yes" => true,
+                        "0" | "false" | "no" => false,
+                        _ => return Err("Choose automatic repair or observation only for the ESP watchdog.".to_string()),
+                    },
+                },
                 tun_transport: form_optional(request, "tun_transport"),
                 transport_port: parse_optional_tunnel_number(request, "transport_port")?,
                 listen_port: parse_optional_tunnel_number(request, "listen_port")?,
@@ -8072,8 +7946,6 @@ fn build_check_definition_from_form(request: &Request) -> Result<CheckDefinition
                 min_tx_packets_delta: parse_u64_value(request, "min_tx_packets_delta", 1),
             };
             auto_fill_generated_tunnel_fields(&mut check)?;
-            crate::runner::validate_tunnel_configuration(&check)?;
-            validate_tunnel_speedtest(&check)?;
             Ok(CheckDefinition::Tunnel(check))
         }
         "v2ray" | "v2ray_simulation" => {
@@ -8842,21 +8714,156 @@ mod tunnel_cleanup_tests {
             "auto_create_interface": false, "inner_local_cidr": "10.20.0.1/30", "inner_probe": "10.20.0.2"})).unwrap()
     }
 
+    fn esp_form() -> Request {
+        Request {
+            method: "POST".into(), path: String::new(), raw_path: String::new(),
+            query: BTreeMap::new(), headers: BTreeMap::new(), cookies: BTreeMap::new(), body: vec![],
+            form: [
+                ("kind", "tunnel"), ("check_id", "cleanup-test"), ("tunnel_protocol", "esp"),
+                ("interface", "external0"), ("inner_local_cidr", "10.20.0.1/30"),
+                ("inner_probe", "10.20.0.2"), ("outer_remote", "192.0.2.2"),
+                ("esp_cipher", "legacy_aes_gcm"),
+            ].into_iter().map(|(k, v)| (k.to_owned(), v.to_owned())).collect(),
+        }
+    }
+
+    #[test]
+    fn watchdog_defaults_and_explicit_switches_survive_form_and_json_roundtrip() {
+        let mut request = esp_form();
+        let original = build_check_definition_from_form(&request).unwrap();
+        let CheckDefinition::Tunnel(defaults) = &original else { panic!() };
+        assert!(defaults.esp_watchdog);
+        for (value, expected) in [("0", false), ("false", false), ("yes", true), ("1", true)] {
+            request.form.insert("esp_watchdog".into(), value.into());
+            let mut next = build_check_definition_from_form(&request).unwrap();
+            preserve_esp_watchdog(&request, &original, &mut next);
+            assert!(!should_cleanup_previous_resources(&original, &next));
+            validate_legacy_esp_resource_edit(&original, &next, true).unwrap();
+            let encoded = serde_json::to_string(&next).unwrap();
+            let CheckDefinition::Tunnel(saved) = serde_json::from_str(&encoded).unwrap() else { panic!() };
+            assert_eq!(saved.esp_watchdog, expected);
+        }
+        for invalid in ["", "restart", "2"] {
+            request.form.insert("esp_watchdog".into(), invalid.into());
+            assert!(build_check_definition_from_form(&request).unwrap_err().contains("watchdog"));
+        }
+    }
+
+    #[test]
+    fn old_edits_cannot_reenable_esp_or_authorize_cleanup() {
+        for managed in [true, false] {
+            let mut request = esp_form();
+            let CheckDefinition::Tunnel(mut old) = build_check_definition_from_form(&request).unwrap() else { panic!() };
+            old.auto_create_interface = managed;
+            old.esp_watchdog = false;
+            let previous = CheckDefinition::Tunnel(old);
+            let mut form_edit = build_check_definition_from_form(&request).unwrap();
+            preserve_esp_watchdog(&request, &previous, &mut form_edit);
+            let json = json!({"kind":"tunnel", "protocol":"esp", "id":"cleanup-test", "interface":"renamed0"});
+            request.form.insert("check_json".into(), json.to_string());
+            request.form.insert("esp_watchdog".into(), "1".into());
+            let mut json_edit = serde_json::from_value(json.clone()).unwrap();
+            preserve_esp_watchdog(&request, &previous, &mut json_edit);
+            for next in [form_edit, json_edit] {
+                assert!(!should_cleanup_previous_resources(&previous, &next));
+                let CheckDefinition::Tunnel(saved) = next else { panic!() };
+                assert!(!saved.esp_watchdog);
+                assert_eq!(saved.auto_create_interface, managed);
+            }
+            let mut explicit = json;
+            explicit["esp_watchdog"] = json!(true);
+            request.form.insert("check_json".into(), explicit.to_string());
+            let mut enabled = serde_json::from_value(explicit).unwrap();
+            preserve_esp_watchdog(&request, &previous, &mut enabled);
+            assert!(!should_cleanup_previous_resources(&enabled, &previous));
+            let CheckDefinition::Tunnel(saved) = enabled else { panic!() };
+            assert!(saved.esp_watchdog);
+            assert_eq!(saved.auto_create_interface, managed);
+        }
+    }
+
+    #[test]
+    fn shared_esp_link_and_id_are_protected_even_for_disabled_observers() {
+        let CheckDefinition::Tunnel(check) = build_check_definition_from_form(&esp_form()).unwrap() else { panic!() };
+        let mut other = check.clone();
+        other.id = "observer".into();
+        other.esp_watchdog = false;
+        other.auto_create_interface = false;
+        let mut row = MonitorCheckRow {
+            db_id: 2, check_id: other.id.clone(), kind: "tunnel".into(), label: String::new(),
+            enabled: false, public_visible: false, display_group: String::new(), group_logo_url: String::new(),
+            group_logo_shape: String::new(), created_at_unix: 0, updated_at_unix: 0,
+            check_json: serde_json::to_string(&CheckDefinition::Tunnel(other.clone())).unwrap(),
+        };
+        let shared = shared_tunnel_resources(&check, &[row.clone()]).unwrap();
+        assert!(shared.interface && shared.protocol);
+        other.interface = Some("xfrm2".into());
+        row.check_json = serde_json::to_string(&CheckDefinition::Tunnel(other)).unwrap();
+        let shared = shared_tunnel_resources(&check, &[row.clone()]).unwrap();
+        assert!(!shared.interface && shared.protocol);
+        row.check_json = "{".into();
+        assert!(shared_tunnel_resources(&check, &[row]).is_err());
+    }
+
+    #[test]
+    fn esp_removal_stops_on_error_and_only_deletes_the_link_last() {
+        let plan = vec![vec!["xfrm".into(), "policy".into(), "delete".into(), "dir".into(), "out".into()]];
+        let mut calls = Vec::new();
+        let error = remove_owned_esp("xfrm1", plan.clone(), |args| {
+            calls.push(args.join(" "));
+            Err("private diagnostic".into())
+        }).unwrap_err();
+        assert!(!error.contains("private diagnostic"));
+        assert_eq!(calls, ["xfrm policy delete dir out"]);
+        calls.clear();
+        remove_owned_esp("xfrm1", plan, |args| {
+            calls.push(args.join(" "));
+            Ok(String::new())
+        }).unwrap();
+        assert_eq!(calls, ["xfrm policy delete dir out", "link delete dev xfrm1"]);
+    }
+
+    fn cleanup_context(directory: &Path) -> Arc<AppContext> {
+        Arc::new(AppContext {
+            db: Database::new(directory.join("must-not-access.db")),
+            check_edits: Mutex::new(BTreeMap::new()),
+            state_file: directory.join("state.json"), branding_dir: directory.join("branding"),
+            runtime: Mutex::new(RuntimeState { monitor_state: PersistedState::default(), previous_cpu: None, previous_net: None }),
+            live_metrics: Mutex::new(DashboardLiveState { previous_cpu: None, previous_net: None }),
+            tunnel_diagnostics_jobs: Mutex::new(BTreeMap::new()),
+        })
+    }
+
+    #[test]
+    fn concurrent_edits_reserve_only_the_affected_check_ids() {
+        let context = cleanup_context(Path::new("unused"));
+        let pending = CheckEdit::begin(&context, "first", "renamed").unwrap();
+        assert!(CheckEdit::begin(&context, "first", "first").is_err());
+        assert!(CheckEdit::begin(&context, "third", "renamed").is_err());
+        let other = CheckEdit::begin(&context, "third", "third").unwrap();
+        drop(pending);
+        assert!(CheckEdit::begin(&context, "first", "renamed").is_ok());
+        drop(other);
+        assert!(context.check_edits.lock().unwrap().is_empty());
+    }
+
     #[test]
     fn monitor_only_removal_preserves_external_system_resources() {
         let directory = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/test-fixtures")
             .join(format!("tunnel-cleanup-{}-{}", std::process::id(), random_hex(6).unwrap()));
         fs::create_dir_all(&directory).unwrap();
-        let context = Arc::new(AppContext {
-            db: Database::new(directory.join("must-not-access.db")),
-            state_file: directory.join("state.json"), branding_dir: directory.join("branding"),
-            runtime: Mutex::new(RuntimeState { monitor_state: PersistedState::default(), previous_cpu: None, previous_net: None }),
-            live_metrics: Mutex::new(DashboardLiveState { previous_cpu: None, previous_net: None }),
-            tunnel_diagnostics_jobs: Mutex::new(BTreeMap::new()),
-        });
+        let context = cleanup_context(&directory);
         // This succeeds without looking up ownership in SQLite or executing ip.
         // Both would fail here; the monitor points at an externally managed link.
         cleanup_tunnel_resources(&context, &tunnel()).unwrap();
+        let mut observed = tunnel();
+        observed.protocol = TunnelProtocol::Esp;
+        observed.auto_create_interface = true;
+        observed.esp_watchdog = false;
+        cleanup_tunnel_resources(&context, &observed).unwrap();
+        observed.auto_create_interface = false;
+        observed.esp_watchdog = true;
+        cleanup_tunnel_resources(&context, &observed).unwrap();
         assert!(!directory.join("must-not-access.db").exists());
         assert!(directory.join("state.json").exists());
         fs::remove_dir_all(directory).unwrap();

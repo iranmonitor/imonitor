@@ -1,3 +1,42 @@
+// Admin table only. Show a fixed set of local repair categories, never raw command
+// output, addresses, key material or unknown fields from previous snapshots.
+fn render_esp_watchdog(result: &crate::types::CheckResult, lang: UiLanguage) -> String {
+    let details = &result.details;
+    let state = match details.get("esp_watchdog_status").and_then(|v| v.as_str()) {
+        Some("healthy") => copy(lang, "تنظیمات محلی سالم است", "Local checks passed"),
+        Some("repaired") => copy(lang, "ترمیم انجام شد", "Repaired"),
+        Some("blocked") => copy(lang, "نیاز به بررسی مدیر", "Review required"),
+        Some("cooldown") => copy(lang, "در انتظار تلاش بعدی", "Waiting to retry"),
+        Some("observing") => copy(lang, "فقط بررسی", "Observing only"),
+        Some("peer_unreachable") => copy(lang, "سمت مقابل پاسخ نداد", "Peer unreachable"),
+        _ => return String::new(),
+    };
+    let mut lines = vec![format!("{} · {}", copy(lang, "بازیابی ESP", "ESP watchdog"), state)];
+    if let Some(seconds) = details.get("esp_watchdog_retry_secs").and_then(|v| v.as_u64()).filter(|s| *s > 0) {
+        lines.push(match lang {
+            UiLanguage::Fa => format!("حداقل {seconds} ثانیه تا تلاش بعدی در زمان بررسی"),
+            UiLanguage::En => format!("Retry delay at last check · {seconds} s"),
+        });
+    }
+    if let Some(repairs) = details.get("esp_repairs").and_then(|v| v.as_array()) {
+        let labels = repairs.iter().filter_map(|value| Some(match value.as_str()? {
+            "interface" => copy(lang, "اینترفیس", "Interface"),
+            "link_up" => copy(lang, "فعال‌سازی رابط", "Link up"),
+            "mtu" => "MTU",
+            "address" => copy(lang, "آدرس داخلی", "Inner address"),
+            "peer_route" => copy(lang, "مسیر سمت مقابل", "Peer route"),
+            "state_out" => copy(lang, "نشست خروجی", "Outbound SA"),
+            "state_in" => copy(lang, "نشست ورودی", "Inbound SA"),
+            "policy_out" => copy(lang, "سیاست خروجی", "Outbound policy"),
+            "policy_in" => copy(lang, "سیاست ورودی", "Inbound policy"),
+            "policy_fwd" => copy(lang, "سیاست هدایت", "Forwarding policy"),
+            _ => return None,
+        })).take(10).collect::<Vec<_>>();
+        if !labels.is_empty() { lines.push(labels.join(copy(lang, "، ", ", "))); }
+    }
+    format!(r#"<div class="table-secondary" data-esp-watchdog-status>{}</div>"#, lines.join("<br>"))
+}
+
 fn render_tunnel_builder(data: &AdminDashboardData, lang: UiLanguage) -> String {
     let mut advanced = render_tunnel_advanced_fields(lang);
     // The connection step owns the local address. Keep exactly one submitted field.
@@ -60,6 +99,13 @@ fn render_tunnel_builder(data: &AdminDashboardData, lang: UiLanguage) -> String 
         ("esp_legacy", text("قدیمی و ناامن؛ فقط برای سازگاری موجود", "Legacy and insecure; existing peers only")),
         ("esp_hint", text("راه‌اندازی جدید ESP از AES-CBC و HMAC-SHA256 با کلیدهای جداگانه HKDF استفاده می‌کند. کلید تصادفی حداقل ۳۲ نویسه، روش و رمزگذاری باید در هر دو سمت یکسان باشند. کلیدهای قدیمی قابل حدس‌اند؛ AES-GCM با کلید ثابت پس از بازسازی نشست خطر تکرار nonce دارد. نشست‌های فعال قدیمی بدون تغییر حفظ می‌شوند، اما ایجاد یا بازسازی آن‌ها انجام نمی‌شود. برای مهاجرت، هر دو سمت را هم‌زمان تغییر دهید یا مدیریت IKE بیرونی و حالت «فقط بررسی اینترفیس موجود» را انتخاب کنید.", "New ESP setups use AES-CBC with HMAC-SHA256 and separate HKDF keys. Both ends need the same random secret of at least 32 characters, derivation, and cipher. Legacy keys are predictable; static-key AES-GCM can reuse nonces after SA recreation. Matching existing live states are preserved, but cannot be created or recreated. Migrate both peers together, or use external IKE management with Check an existing interface only.")),
         ("esp_generate", text("ساخت کلید امن ESP", "Generate secure ESP key")),
+        ("esp_watchdog", text("بازیابی خودکار ESP", "ESP watchdog")),
+        ("esp_auto_repair", text("بررسی و ترمیم خودکار", "Check and repair automatically")),
+        ("esp_observe", text("فقط بررسی، بدون ایجاد یا ترمیم", "Observe only, without setup or repairs")),
+        ("esp_watchdog_help", text("برای تونل‌های تحت مدیریت، در هر نوبت وضعیت محلی بررسی می‌شود. ترمیم خودکار فقط اجزای لازم همین تونل را بازمی‌گرداند. پاسخ ندادن سمت مقابل به‌تنهایی باعث بازسازی نمی‌شود.", "Each check inspects this managed tunnel. Automatic repair restores missing local components. A missed peer response alone never triggers a rebuild.")),
+        ("esp_external", text("اینترفیس را سرویس دیگری مدیریت می‌کند. بازیابی خودکار ESP غیرفعال است.", "An external service manages this interface. Automatic ESP repair is off.")),
+        ("esp_observe_hint", text("در حالت فقط بررسی، برنامه تونل را ایجاد یا ترمیم نمی‌کند. وضعیت را بعد از بررسی بعدی در جدول تونل‌ها ببینید.", "In observation mode, checks leave the tunnel untouched. See its status in the tunnel table after the next check.")),
+        ("save_observe", text("ذخیره و بررسی", "Save and monitor")),
         ("advanced_title", text("گزینه‌های بیشتر", "More options")),
         ("identifier", text("شناسه اتصال", "Connection identifier")),
         ("identifier_hint", text("از روی نام به‌صورت خودکار ساخته می‌شود؛ در صورت نیاز تغییر دهید.", "Generated from the name. Change it only if you need a particular identifier.")),

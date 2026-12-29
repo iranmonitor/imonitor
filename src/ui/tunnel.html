@@ -47,6 +47,15 @@
         <select name="esp_key_derivation" id="tunnelEspDerivation"><option value="hkdf_sha256" selected>HKDF-SHA256 · @@esp_secure@@</option><option value="legacy">@@esp_legacy@@</option></select>
         <p class="field-hint">@@esp_hint@@</p>
         <button type="button" class="ghost" data-generate-esp-key>@@esp_generate@@</button>
+        <div data-esp-watchdog>
+          <label for="tunnelEspWatchdog">@@esp_watchdog@@</label>
+          <select name="esp_watchdog" id="tunnelEspWatchdog" aria-describedby="espWatchdogHelp">
+            <option value="1" selected>@@esp_auto_repair@@</option>
+            <option value="0">@@esp_observe@@</option>
+          </select>
+          <p class="field-hint" id="espWatchdogHelp">@@esp_watchdog_help@@</p>
+        </div>
+        <p class="field-hint" data-esp-external hidden>@@esp_external@@</p>
       </div>
       @@advanced_fields@@
       <details class="soft-details"><summary>@@tuning_title@@</summary><p class="field-hint">@@tuning_hint@@</p><div class="form-grid">
@@ -71,10 +80,10 @@
         <div><label for="tunnelSpeedPort">@@speedtest_port@@</label><input type="number" name="speedtest_port" id="tunnelSpeedPort" min="1" max="65535" value="5201"></div>
       </div></details>
       <div class="peer-guide"><div class="peer-guide__head"><div><span class="eyebrow">@@peer_label@@</span><h3>@@peer_title@@</h3></div><button type="button" class="ghost" data-copy-peer-guide>@@copy@@</button></div><p>@@peer_hint@@</p><pre class="code-block" id="tunnelPeerGuide"></pre><p class="field-hint" id="tunnelPeerCopyStatus" role="status"></p></div>
-      <div class="guide-callout"><strong>@@after_save@@</strong><p>@@after_save_hint@@</p></div>
+      <div class="guide-callout"><strong>@@after_save@@</strong><p data-setup-hint>@@after_save_hint@@</p><p data-observe-hint hidden>@@esp_observe_hint@@</p></div>
     </div>
   </div>
   <div id="tunnelWizardError" class="inline-alert inline-alert--danger" role="alert" hidden></div>
-  <div class="wizard-actions"><button type="button" class="ghost" data-wizard-back>@@back@@</button><div class="wizard-actions__spacer"></div><button type="button" data-wizard-next>@@next@@ <span aria-hidden="true">→</span></button><button type="submit" data-wizard-save>@@save@@</button></div>
+  <div class="wizard-actions"><button type="button" class="ghost" data-wizard-back>@@back@@</button><div class="wizard-actions__spacer"></div><button type="button" data-wizard-next>@@next@@ <span aria-hidden="true">→</span></button><button type="submit" data-wizard-save data-save-default="@@save@@" data-save-observe="@@save_observe@@">@@save@@</button></div>
   <noscript><p class="inline-alert">@@no_script@@</p></noscript>
 </form>

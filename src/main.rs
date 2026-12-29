@@ -2,6 +2,7 @@ mod app;
 mod app_types;
 mod config;
 mod db;
+mod guarded_ip;
 mod hardware;
 mod http;
 mod platform;

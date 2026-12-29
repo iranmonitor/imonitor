@@ -33,6 +33,28 @@ mod tests {
     }
 
     #[test]
+    fn esp_recovery_controls_and_status_are_bilingual_and_redacted() {
+        let mut data = fixture();
+        let result = &mut data.latest_results[1];
+        result.details.insert("esp_watchdog_status".into(), serde_json::json!("cooldown"));
+        result.details.insert("esp_watchdog_retry_secs".into(), serde_json::json!(33));
+        result.details.insert("esp_repairs".into(), serde_json::json!(["policy_out", "<unsafe-repair>"]));
+        for (lang, label, policy) in [
+            (UiLanguage::En, "Waiting to retry", "Outbound policy"),
+            (UiLanguage::Fa, "در انتظار تلاش بعدی", "سیاست خروجی"),
+        ] {
+            let status = render_esp_watchdog(result, lang);
+            assert!(status.contains(label) && status.contains(policy) && status.contains("33"));
+            assert!(!status.contains("unsafe-repair"));
+        }
+        for lang in [UiLanguage::En, UiLanguage::Fa] {
+            let html = render_tunnel_builder(&data, lang);
+            assert_eq!(html.matches("name=\"esp_watchdog\"").count(), 1);
+            assert!(html.contains("data-save-observe") && !html.contains("@@esp_"));
+        }
+    }
+
+    #[test]
     fn monitoring_and_tunnels_show_distinct_saved_checks_and_forms() {
         let data=fixture();
         let monitor=render_admin_dashboard(&data,UiLanguage::En,None,"",AdminSection::Monitors);

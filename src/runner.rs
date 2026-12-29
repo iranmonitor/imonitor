@@ -1,3 +1,8 @@
+mod esp_link;
+mod esp_state;
+mod esp_watchdog;
+mod esp_outer;
+
 use crate::config::{
     AgentConfig, CheckDefinition, DnsCheck, DnsRecordType, EspCipher, EspKeyDerivation, FtpCheck, IcmpCheck, IpVersion,
     LocalEntryType, ProxyType, RdpCheck, SocketCheck, SshCheck, TunnelCheck, TunnelProtocol,
@@ -1749,11 +1754,11 @@ pub fn validate_tunnel_configuration(check: &TunnelCheck) -> Result<(), String> 
             } else if required { return Err(format!("{label} is required for managed WireGuard tunnels.")); }
         }
     }
-    if check.protocol == TunnelProtocol::Esp && check.esp_cipher == EspCipher::AesCbcHmacSha256
+    if check.auto_create_interface && check.protocol == TunnelProtocol::Esp && check.esp_cipher == EspCipher::AesCbcHmacSha256
         && check.esp_key_derivation != EspKeyDerivation::HkdfSha256 {
         return Err("Managed AES-CBC/HMAC-SHA256 ESP requires HKDF-SHA256 derivation and the same random shared secret on both peers.".to_string());
     }
-    if matches!(check.protocol, TunnelProtocol::Esp) && check.esp_key_derivation == EspKeyDerivation::HkdfSha256 {
+    if check.auto_create_interface && matches!(check.protocol, TunnelProtocol::Esp) && check.esp_key_derivation == EspKeyDerivation::HkdfSha256 {
         let secret = check.tunnel_key.as_deref().unwrap_or("");
         if !(32..=128).contains(&secret.len()) || !secret.bytes().all(|byte| byte.is_ascii_graphic()) {
             return Err("Secure ESP needs the same random shared secret on both peers (32–128 ASCII characters, no spaces).".to_string());
@@ -4046,6 +4051,7 @@ fn tunnel_runtime_fingerprint(check: &TunnelCheck) -> Result<String, String> {
 
 /// Retire forwarding helpers for removed, disabled, or no-longer-managed checks.
 pub fn sync_tunnel_runtimes(checks: &[CheckDefinition]) {
+    esp_watchdog::sync(checks);
     let active = checks.iter().filter_map(|definition| match definition {
         CheckDefinition::Tunnel(check) if check.auto_create_interface
             && matches!(check.protocol, TunnelProtocol::Tun | TunnelProtocol::Ssh) => Some(check.id.as_str()),
@@ -4057,6 +4063,7 @@ pub fn sync_tunnel_runtimes(checks: &[CheckDefinition]) {
 
 /// An explicit check removal can stop forwarding immediately, before the next cycle.
 pub fn retire_tunnel_runtime(check_id: &str) {
+    esp_watchdog::retire(check_id);
     let mut registry = tunnel_runtime_registry().lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     registry.remove(check_id);
 }
@@ -5181,7 +5188,7 @@ fn ensure_managed_tunnel_interface(
         .as_deref()
         .ok_or_else(|| "interface-based tunnel checks need an interface name".to_string())?;
     let interface_path = Path::new("/sys/class/net").join(interface);
-    let mut interface_exists = interface_path.exists();
+    let interface_exists = interface_path.exists();
     if !check.auto_create_interface {
         if !interface_exists { return Err(format!("network interface not found: {interface}")); }
         details.insert("managed_tunnel_mode".to_string(), json!("existing_interface"));
@@ -5192,36 +5199,16 @@ fn ensure_managed_tunnel_interface(
         || (check.protocol == TunnelProtocol::Wireguard && (check.local_outer.is_some() || check.source_interface.is_some())) {
         validate_routed_outer_source(check, details)?;
     }
-    if interface_exists && matches!(check.protocol, TunnelProtocol::Esp) {
-        let expected_if_id = resolve_xfrm_if_id(check);
-        if let Some(current_if_id) = read_xfrm_interface_if_id(interface)? {
-            details.insert(
-                "managed_tunnel_current_if_id".to_string(),
-                json!(format!("0x{current_if_id:x}")),
-            );
-            details.insert(
-                "managed_tunnel_expected_if_id".to_string(),
-                json!(format!("0x{expected_if_id:x}")),
-            );
-            if current_if_id != expected_if_id {
-                run_command_owned(
-                    "ip",
-                    vec![
-                        "link".to_string(),
-                        "delete".to_string(),
-                        "dev".to_string(),
-                        interface.to_string(),
-                    ],
-                )
-                .map_err(|error| {
-                    format!(
-                        "managed ESP/XFRM interface {interface} exists with wrong if_id and could not be recreated: {error}"
-                    )
-                })?;
-                interface_exists = false;
-                details.insert("managed_tunnel_recreated".to_string(), json!(true));
-            }
-        }
+    if check.protocol == TunnelProtocol::Esp {
+        return esp_watchdog::watch(check, details, |repair, details| {
+            let selected = esp_outer::inspect(check, details)?;
+            let mut repairs = Vec::new();
+            let observed = esp_link::ensure(&selected, repair, details, &mut repairs);
+            details.insert("esp_repairs".into(), json!(repairs));
+            observed?;
+            esp_state::reconcile(&selected, interface, details, repair)?;
+            Ok(())
+        });
     }
     if !interface_exists {
         if !check.auto_create_interface {
@@ -5777,7 +5764,7 @@ fn parse_route_output_for_dev(output: &str) -> Option<String> {
     None
 }
 
-fn resolve_xfrm_if_id(check: &TunnelCheck) -> u32 {
+pub(crate) fn resolve_xfrm_if_id(check: &TunnelCheck) -> u32 {
     if let Some(raw) = check.tunnel_key.as_deref() {
         let trimmed = raw.trim();
         if let Some(hex) = trimmed
@@ -5852,24 +5839,19 @@ fn ip_sort_key(ip: &IpAddr) -> (u8, Vec<u8>) {
     }
 }
 
-fn read_xfrm_interface_if_id(interface: &str) -> Result<Option<u32>, String> {
-    let output = run_command_capture("ip", &["-d", "link", "show", interface])?;
-    for line in output.lines() {
-        let parts = line.split_whitespace().collect::<Vec<_>>();
-        for window in parts.windows(2) {
-            if window[0] == "if_id" {
-                let raw = window[1].trim().trim_end_matches(',');
-                if let Some(hex) = raw.strip_prefix("0x").or_else(|| raw.strip_prefix("0X")) {
-                    if let Ok(value) = u32::from_str_radix(hex, 16) {
-                        return Ok(Some(value));
-                    }
-                } else if let Ok(value) = raw.parse::<u32>() {
-                    return Ok(Some(value));
-                }
-            }
-        }
+pub(crate) fn with_esp_cleanup(
+    check: &TunnelCheck,
+    cleanup: impl FnOnce(Vec<Vec<String>>) -> Result<(), String>,
+) -> Result<(), String> {
+    if !check.auto_create_interface || !check.esp_watchdog || check.protocol != TunnelProtocol::Esp {
+        return Ok(());
     }
-    Ok(None)
+    esp_watchdog::with_cleanup(check, || {
+        validate_tunnel_configuration(check)?;
+        if !esp_link::check_ownership(check)? { return Ok(()); }
+        let interface = check.interface.as_deref().ok_or("Missing ESP interface")?;
+        cleanup(esp_state::cleanup_plan(check, interface)?)
+    })
 }
 
 fn apply_managed_tunnel_runtime_config(
@@ -5894,166 +5876,10 @@ fn apply_managed_tunnel_runtime_config(
         configure_wireguard_interface(check, interface, details)?;
     }
     ensure_tunnel_inner_address(check, interface, details)?;
-    if matches!(check.protocol, TunnelProtocol::Esp) {
-        configure_esp_xfrm_tunnel(check, interface, details)?;
-    }
     Ok(())
 }
 
-fn configure_esp_xfrm_tunnel(
-    check: &TunnelCheck,
-    interface: &str,
-    details: &mut BTreeMap<String, Value>,
-) -> Result<(), String> {
-    let remote_outer = check
-        .outer_remote
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .ok_or_else(|| "ESP tunnel creation needs Outer Remote set to the other server IP".to_string())?;
-    let local_outer = resolve_effective_local_outer(check)?;
-    let remote_inner = check
-        .inner_probe
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .ok_or_else(|| "ESP tunnel creation needs Inner Probe set to the remote tunnel IP".to_string())?;
-    let local_inner = resolve_live_interface_inner_ip(interface, effective_probe_ip_version(remote_inner, check.ip_version))?
-        .ok_or_else(|| format!("ESP tunnel interface {interface} has no local inner IP configured"))?;
-    let if_id = resolve_xfrm_if_id(check);
-    let reqid = resolve_esp_reqid(check);
-    let outbound_spi = resolve_esp_spi(&local_outer, remote_outer, if_id, "out");
-    let inbound_spi = resolve_esp_spi(remote_outer, &local_outer, if_id, "out");
-    let outbound_crypto = derive_esp_state_crypto(check, &local_outer, remote_outer)?;
-    let inbound_crypto = derive_esp_state_crypto(check, remote_outer, &local_outer)?;
-    let inner_wildcard = if local_inner.contains(':') { "::/0" } else { "0.0.0.0/0" };
-
-    // Preserve live SAs, replay counters, and protected traffic when unchanged.
-    // Reading only these exact states also works after a panel service restart.
-    if esp_state_configuration_matches(&local_outer, remote_outer, outbound_spi, reqid, if_id, &outbound_crypto)
-        && esp_state_configuration_matches(remote_outer, &local_outer, inbound_spi, reqid, if_id, &inbound_crypto)
-        && esp_policy_exists("out", &local_inner, remote_inner, if_id, reqid)
-        && esp_policy_exists("in", remote_inner, &local_inner, if_id, reqid)
-        && esp_policy_exists("fwd", remote_inner, &local_inner, if_id, reqid) {
-        details.insert("esp_configuration_reused".to_string(), json!(true));
-        details.insert("esp_if_id".to_string(), json!(format!("0x{if_id:x}")));
-        details.insert("esp_reqid".to_string(), json!(reqid));
-        return Ok(());
-    }
-
-    // Static AES-GCM cannot safely restart its nonce sequence after SA loss.
-    // Never remove an existing legacy SA here or recreate it with the same key.
-    ensure_esp_creation_safe(check)?;
-
-    cleanup_esp_xfrm_runtime(
-        &local_outer,
-        remote_outer,
-        &local_inner,
-        remote_inner,
-        reqid,
-        if_id,
-        outbound_spi,
-        inbound_spi,
-    );
-
-    for state in [
-        build_esp_state_add_command(&local_outer, remote_outer, outbound_spi, reqid, if_id, inner_wildcard, &outbound_crypto),
-        build_esp_state_add_command(remote_outer, &local_outer, inbound_spi, reqid, if_id, inner_wildcard, &inbound_crypto),
-    ] {
-        run_command_owned("ip", state)
-            .map_err(|error| format!("failed to configure ESP XFRM state on {interface}: {error}"))?;
-    }
-
-    let local_selector = host_selector(&local_inner);
-    let remote_selector = host_selector(remote_inner);
-    for policy in [
-        vec![
-            "xfrm".to_string(),
-            "policy".to_string(),
-            "add".to_string(),
-            "dir".to_string(),
-            "out".to_string(),
-            "if_id".to_string(),
-            format!("0x{if_id:x}"),
-            "src".to_string(),
-            local_selector.clone(),
-            "dst".to_string(),
-            remote_selector.clone(),
-            "tmpl".to_string(),
-            "src".to_string(),
-            local_outer.clone(),
-            "dst".to_string(),
-            remote_outer.to_string(),
-            "proto".to_string(),
-            "esp".to_string(),
-            "reqid".to_string(),
-            reqid.to_string(),
-            "mode".to_string(),
-            "tunnel".to_string(),
-        ],
-        vec![
-            "xfrm".to_string(),
-            "policy".to_string(),
-            "add".to_string(),
-            "dir".to_string(),
-            "in".to_string(),
-            "if_id".to_string(),
-            format!("0x{if_id:x}"),
-            "src".to_string(),
-            remote_selector.clone(),
-            "dst".to_string(),
-            local_selector.clone(),
-            "tmpl".to_string(),
-            "src".to_string(),
-            remote_outer.to_string(),
-            "dst".to_string(),
-            local_outer.clone(),
-            "proto".to_string(),
-            "esp".to_string(),
-            "reqid".to_string(),
-            reqid.to_string(),
-            "mode".to_string(),
-            "tunnel".to_string(),
-        ],
-        vec![
-            "xfrm".to_string(),
-            "policy".to_string(),
-            "add".to_string(),
-            "dir".to_string(),
-            "fwd".to_string(),
-            "if_id".to_string(),
-            format!("0x{if_id:x}"),
-            "src".to_string(),
-            remote_selector.clone(),
-            "dst".to_string(),
-            local_selector.clone(),
-            "tmpl".to_string(),
-            "src".to_string(),
-            remote_outer.to_string(),
-            "dst".to_string(),
-            local_outer.clone(),
-            "proto".to_string(),
-            "esp".to_string(),
-            "reqid".to_string(),
-            reqid.to_string(),
-            "mode".to_string(),
-            "tunnel".to_string(),
-        ],
-    ] {
-        run_command_owned("ip", policy)
-            .map_err(|error| format!("failed to configure ESP XFRM policy on {interface}: {error}"))?;
-    }
-
-    details.insert("esp_if_id".to_string(), json!(format!("0x{if_id:x}")));
-    details.insert("esp_reqid".to_string(), json!(reqid));
-    details.insert("esp_local_outer".to_string(), json!(local_outer));
-    details.insert("esp_remote_outer".to_string(), json!(remote_outer));
-    details.insert("esp_local_inner".to_string(), json!(local_inner));
-    details.insert("esp_remote_inner".to_string(), json!(remote_inner));
-    Ok(())
-}
-
-fn resolve_effective_local_outer(check: &TunnelCheck) -> Result<String, String> {
+pub(crate) fn resolve_effective_local_outer(check: &TunnelCheck) -> Result<String, String> {
     if let Some(local_outer) = check
         .local_outer
         .as_deref()
@@ -6111,32 +5937,6 @@ fn parse_route_output_for_src(output: &str) -> Option<String> {
         }
     }
     None
-}
-
-fn resolve_live_interface_inner_ip(interface: &str, family: IpVersion) -> Result<Option<String>, String> {
-    let output = run_command_capture("ip", &["-o", "addr", "show", "dev", interface])?;
-    for line in output.lines() {
-        let parts = line.split_whitespace().collect::<Vec<_>>();
-        if parts.len() < 4 {
-            continue;
-        }
-        match (family, parts[2]) {
-            (IpVersion::Ipv4 | IpVersion::Any, "inet") => {
-                let value = parts[3].split('/').next().unwrap_or("").trim();
-                if !value.is_empty() {
-                    return Ok(Some(value.to_string()));
-                }
-            }
-            (IpVersion::Ipv6 | IpVersion::Any, "inet6") => {
-                let value = parts[3].split('/').next().unwrap_or("").trim().to_ascii_lowercase();
-                if !value.is_empty() && !value.starts_with("fe80:") {
-                    return Ok(Some(value));
-                }
-            }
-            _ => {}
-        }
-    }
-    Ok(None)
 }
 
 fn resolve_esp_reqid(check: &TunnelCheck) -> u32 {
@@ -6235,12 +6035,6 @@ fn host_selector(value: &str) -> String {
     }
 }
 
-fn esp_state_configuration_matches(source: &str, destination: &str, spi: u32, reqid: u32, if_id: u32, crypto: &EspStateCrypto) -> bool {
-    let spi_text = format!("0x{spi:x}");
-    let Ok(output) = run_command_capture("ip", &["xfrm", "state", "get", "src", source, "dst", destination, "proto", "esp", "spi", &spi_text]) else { return false; };
-    esp_state_output_matches(&output, reqid, if_id, crypto)
-}
-
 fn esp_state_output_matches(output: &str, reqid: u32, if_id: u32, crypto: &EspStateCrypto) -> bool {
     let words = output.split_whitespace().collect::<Vec<_>>();
     let expected_reqid = reqid.to_string();
@@ -6253,101 +6047,6 @@ fn esp_state_output_matches(output: &str, reqid: u32, if_id: u32, crypto: &EspSt
     };
     crypto_matches && words.windows(2).any(|pair| pair[0] == "reqid" && pair[1] == expected_reqid)
         && words.windows(2).any(|pair| pair[0] == "if_id" && parse_number(pair[1]) == Some(if_id))
-}
-
-fn esp_policy_exists(direction: &str, source: &str, destination: &str, if_id: u32, reqid: u32) -> bool {
-    let local = host_selector(source);
-    let remote = host_selector(destination);
-    let id = format!("0x{if_id:x}");
-    let Ok(output) = run_command_capture("ip", &["xfrm", "policy", "get", "dir", direction, "src", &local, "dst", &remote, "if_id", &id]) else { return false; };
-    let words = output.split_whitespace().collect::<Vec<_>>();
-    words.windows(2).any(|part| part == ["proto", "esp"])
-        && words.windows(2).any(|part| part[0] == "reqid" && part[1] == reqid.to_string())
-}
-
-fn cleanup_esp_xfrm_runtime(
-    local_outer: &str,
-    remote_outer: &str,
-    local_inner: &str,
-    remote_inner: &str,
-    reqid: u32,
-    if_id: u32,
-    outbound_spi: u32,
-    inbound_spi: u32,
-) {
-    let local_selector = host_selector(local_inner);
-    let remote_selector = host_selector(remote_inner);
-    let cleanup_commands: Vec<Vec<String>> = vec![
-        vec![
-            "xfrm".to_string(),
-            "policy".to_string(),
-            "delete".to_string(),
-            "dir".to_string(),
-            "out".to_string(),
-            "if_id".to_string(),
-            format!("0x{if_id:x}"),
-            "src".to_string(),
-            local_selector.clone(),
-            "dst".to_string(),
-            remote_selector.clone(),
-        ],
-        vec![
-            "xfrm".to_string(),
-            "policy".to_string(),
-            "delete".to_string(),
-            "dir".to_string(),
-            "in".to_string(),
-            "if_id".to_string(),
-            format!("0x{if_id:x}"),
-            "src".to_string(),
-            remote_selector.clone(),
-            "dst".to_string(),
-            local_selector.clone(),
-        ],
-        vec![
-            "xfrm".to_string(),
-            "policy".to_string(),
-            "delete".to_string(),
-            "dir".to_string(),
-            "fwd".to_string(),
-            "if_id".to_string(),
-            format!("0x{if_id:x}"),
-            "src".to_string(),
-            remote_selector.clone(),
-            "dst".to_string(),
-            local_selector.clone(),
-        ],
-        vec![
-            "xfrm".to_string(),
-            "state".to_string(),
-            "delete".to_string(),
-            "src".to_string(),
-            local_outer.to_string(),
-            "dst".to_string(),
-            remote_outer.to_string(),
-            "proto".to_string(),
-            "esp".to_string(),
-            "spi".to_string(),
-            format!("0x{outbound_spi:x}"),
-        ],
-        vec![
-            "xfrm".to_string(),
-            "state".to_string(),
-            "delete".to_string(),
-            "src".to_string(),
-            remote_outer.to_string(),
-            "dst".to_string(),
-            local_outer.to_string(),
-            "proto".to_string(),
-            "esp".to_string(),
-            "spi".to_string(),
-            format!("0x{inbound_spi:x}"),
-        ],
-    ];
-    for command in cleanup_commands {
-        let _ = run_command_owned("ip", command);
-    }
-    let _ = reqid;
 }
 
 fn configure_encap_receive_port(
@@ -6721,14 +6420,19 @@ fn run_esp_tunnel(
     started: Instant,
     mut details: BTreeMap<String, Value>,
 ) -> CheckResult {
-    details.insert("esp_key_derivation".to_string(), json!(match check.esp_key_derivation {
-        EspKeyDerivation::Legacy => "legacy", EspKeyDerivation::HkdfSha256 => "hkdf_sha256",
-    }));
-    details.insert("esp_cipher".to_string(), json!(check.esp_cipher));
-    if check.esp_cipher == EspCipher::LegacyAesGcm {
-        details.insert("security_warning".to_string(), json!("Legacy static AES-GCM requires dynamic IKE management. Exact live states are preserved, but cannot be recreated safely after SA loss/reboot. Coordinate both peers to WireGuard or AES-CBC/HMAC-SHA256 with HKDF and a new random secret. Legacy predictable derivation must also be replaced."));
+    if !check.auto_create_interface {
+        details.insert("esp_watchdog_status".into(), json!("observing"));
+        details.insert("esp_key_management".into(), json!("external"));
     } else {
-        details.insert("esp_key_management".to_string(), json!("manual shared secret; no automatic rekey or forward secrecy; WireGuard is the recommended Secure profile"));
+        details.insert("esp_key_derivation".to_string(), json!(match check.esp_key_derivation {
+            EspKeyDerivation::Legacy => "legacy", EspKeyDerivation::HkdfSha256 => "hkdf_sha256",
+        }));
+        details.insert("esp_cipher".to_string(), json!(check.esp_cipher));
+        if check.esp_cipher == EspCipher::LegacyAesGcm {
+            details.insert("security_warning".to_string(), json!("Legacy static AES-GCM requires dynamic IKE management. Exact live states are preserved, but cannot be recreated safely after SA loss/reboot. Coordinate both peers to WireGuard or AES-CBC/HMAC-SHA256 with HKDF and a new random secret. Legacy predictable derivation must also be replaced."));
+        } else {
+            details.insert("esp_key_management".to_string(), json!("manual shared secret; no automatic rekey or forward secrecy; WireGuard is the recommended Secure profile"));
+        }
     }
     if let Some(interface) = &check.interface {
         details.insert("interface".to_string(), json!(interface));
@@ -6752,25 +6456,23 @@ fn run_esp_tunnel(
         }
     }
 
-    let xfrm_output = match run_command_capture("ip", &["xfrm", "state"]) {
-        Ok(output) => output,
-        Err(error) => {
-            return make_result(
-                &check.id,
-                "tunnel",
-                CheckStatus::Down,
-                format!("failed to inspect xfrm state with iproute2: {error}"),
-                observed_at,
-                started,
-                None,
-                Some(check.ip_version),
-                None,
-                details,
-            )
+    let state_present = if check.auto_create_interface {
+        // The managed path verified the exact pair and all three policies.
+        check.interface.is_some() && details.contains_key("esp_configuration_reused")
+    } else {
+        if check.local_outer.is_none() && check.outer_remote.is_none() {
+            return make_result(&check.id, "tunnel", CheckStatus::Degraded,
+                "Specify an outer endpoint to identify the external ESP association",
+                observed_at, started, None, Some(check.ip_version), check.interface.clone(), details);
+        }
+        match run_command_capture("ip", &["xfrm", "state", "list", "nokeys"]) {
+            Ok(output) => xfrm_state_matches(&output, check.local_outer.as_deref(), check.outer_remote.as_deref()),
+            Err(error) => return make_result(
+                &check.id, "tunnel", CheckStatus::Down, format!("Cannot inspect ESP state: {error}"),
+                observed_at, started, None, Some(check.ip_version), None, details,
+            ),
         }
     };
-
-    let state_present = xfrm_state_matches(&xfrm_output, check.local_outer.as_deref(), check.outer_remote.as_deref());
 
     details.insert("xfrm_state_present".to_string(), json!(state_present));
     if let Some(local_outer) = &check.local_outer {
@@ -6818,16 +6520,17 @@ fn run_esp_tunnel(
 
     if let Some(inner_probe) = &check.inner_probe {
         details.insert("inner_probe".to_string(), json!(inner_probe));
-        if let Some(interface) = &check.interface {
-            details.insert("inner_probe_bind".to_string(), json!(interface));
-        }
+        let Some(interface) = check.interface.as_deref() else {
+            return make_result(&check.id, "tunnel", CheckStatus::Degraded,
+                "Specify the ESP interface for a protected inner probe",
+                observed_at, started, None, Some(check.ip_version), check.outer_remote.clone(), details);
+        };
+        details.insert("inner_probe_bind".to_string(), json!(interface));
         match run_ping(
             inner_probe,
             effective_probe_ip_version(inner_probe, check.ip_version),
             check.timeout_ms,
-            check.interface
-                .as_deref()
-                .or(check.source_interface.as_deref()),
+            Some(interface),
         ) {
             Ok(outcome) => {
                 if let Some(latency_ms) = outcome.latency_ms {
@@ -6848,6 +6551,7 @@ fn run_esp_tunnel(
                 );
             }
             Err(error) => {
+                details.insert("esp_watchdog_status".into(), json!("peer_unreachable"));
                 return make_result(
                     &check.id,
                     "tunnel",
@@ -6934,7 +6638,7 @@ fn run_ping(
     timeout_ms: u64,
     interface: Option<&str>,
 ) -> Result<PingOutcome, String> {
-    let timeout_secs = ((timeout_ms + 999) / 1000).max(1);
+    let timeout_secs = timeout_ms.clamp(1, 30_000).div_ceil(1000);
     let mut args: Vec<String> = vec![
         "-n".to_string(),
         "-c".to_string(),
@@ -6956,29 +6660,13 @@ fn run_ping(
 
     args.push(target.to_string());
 
-    let output = Command::new("ping")
-        .args(&args)
-        .output()
-        .map_err(|error| format!("failed to run ping: {error}"))?;
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let summary = if stdout.trim().is_empty() {
-        stderr.trim().to_string()
-    } else if stderr.trim().is_empty() {
-        stdout.trim().to_string()
-    } else {
-        format!("{}\n{}", stdout.trim(), stderr.trim())
-    };
-
-    if output.status.success() {
-        Ok(PingOutcome {
-            latency_ms: parse_ping_latency(&summary),
-            summary: truncate(&summary, 220),
-        })
-    } else {
-        Err(format!("ping failed: {}", truncate(first_non_empty_line(&summary), 220)))
-    }
+    let summary = crate::guarded_ip::ping(
+        &args.iter().map(String::as_str).collect::<Vec<_>>(), timeout_ms,
+    ).map_err(|error| format!("ping failed: {}", truncate(first_non_empty_line(&error), 220)))?;
+    Ok(PingOutcome {
+        latency_ms: parse_ping_latency(&summary),
+        summary: truncate(summary.trim(), 220),
+    })
 }
 
 fn effective_probe_ip_version(target: &str, requested: IpVersion) -> IpVersion {
@@ -7727,6 +7415,7 @@ fn read_u64_file(path: PathBuf) -> Result<u64, String> {
 }
 
 fn run_command_capture(command: &str, args: &[&str]) -> Result<String, String> {
+    if command == "ip" { return crate::guarded_ip::run(args); }
     let output = Command::new(command)
         .args(args)
         .output()
@@ -7739,15 +7428,7 @@ fn run_command_capture(command: &str, args: &[&str]) -> Result<String, String> {
 }
 
 fn run_command_owned(command: &str, args: Vec<String>) -> Result<(), String> {
-    let output = Command::new(command)
-        .args(args)
-        .output()
-        .map_err(|error| format!("failed to execute {command}: {error}"))?;
-    if output.status.success() {
-        Ok(())
-    } else {
-        Err(String::from_utf8_lossy(&output.stderr).trim().to_string())
-    }
+    run_command_capture(command, &args.iter().map(String::as_str).collect::<Vec<_>>()).map(|_| ())
 }
 
 fn make_result(
@@ -8288,7 +7969,9 @@ mod tests {
     fn linux_kernel_fixture_runtime() {
         let path = std::env::var_os("IMONITOR_KERNEL_CHECK_FILE").expect("IMONITOR_KERNEL_CHECK_FILE is required");
         let check: TunnelCheck = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
-        assert!(check.id.starts_with("accept-") && check.interface.as_deref() == Some("imtest0"), "only synthetic acceptance fixtures are allowed");
+        let interface = check.interface.as_deref().unwrap();
+        assert!(check.id.starts_with("accept-") && (interface == "imtest0"
+            || interface == "imtest1" && check.protocol == TunnelProtocol::Esp), "only synthetic acceptance fixtures are allowed");
         let mut details = BTreeMap::new();
         validate_tunnel_configuration(&check).unwrap();
         eprintln!("Fixture phase: first interface ensure begins for {}", check.id);
@@ -8299,7 +7982,7 @@ mod tests {
             eprintln!("GUE live settings after first ensure: {live}");
             assert!(live.contains(&format!("encap-dport {} ", check.transport_port.unwrap_or(5555))), "first ensure changed the configured GUE destination port");
         }
-        let if_index = read_trimmed("/sys/class/net/imtest0/ifindex".into()).unwrap();
+        let if_index = read_trimmed(format!("/sys/class/net/{interface}/ifindex").into()).unwrap();
         eprintln!("Fixture phase: second interface ensure begins for {}", check.id);
         ensure_managed_tunnel_interface(&check, &mut details).unwrap();
         eprintln!("Fixture phase: second interface ensure completed for {}", check.id);
@@ -8308,10 +7991,18 @@ mod tests {
             eprintln!("GUE live settings after second ensure: {live}");
             assert!(live.contains(&format!("encap-dport {} ", check.transport_port.unwrap_or(5555))), "second ensure changed the configured GUE destination port");
         }
-        assert_eq!(read_trimmed("/sys/class/net/imtest0/ifindex".into()).unwrap(), if_index, "unchanged configuration recreated the device");
-        assert_eq!(read_trimmed("/sys/class/net/imtest0/mtu".into()).unwrap(), "1400");
+        assert_eq!(read_trimmed(format!("/sys/class/net/{interface}/ifindex").into()).unwrap(), if_index, "unchanged configuration recreated the device");
+        assert_eq!(read_trimmed(format!("/sys/class/net/{interface}/mtu").into()).unwrap(), "1400");
         if check.protocol == TunnelProtocol::Esp { assert_eq!(details.get("esp_configuration_reused"), Some(&json!(true))); }
         if check.protocol == TunnelProtocol::Encap { assert_eq!(details.get("encap_receive_port_reused"), Some(&json!(true))); }
+        if std::env::var("IMONITOR_EXPECT_PEER").as_deref() == Ok("silent") {
+            assert_eq!(check.protocol, TunnelProtocol::Esp);
+            let state = Arc::new(Mutex::new(PersistedState::default()));
+            let result = run_tunnel(&check, &state, 60);
+            assert_eq!(result.status, CheckStatus::Down);
+            assert_eq!(result.details.get("esp_watchdog_status"), Some(&json!("peer_unreachable")));
+            assert_eq!(result.details.get("esp_repairs"), Some(&json!([])));
+        }
         if std::env::var("IMONITOR_EXPECT_PEER").as_deref() == Ok("1") {
             let state = Arc::new(Mutex::new(PersistedState::default()));
             eprintln!("Fixture phase: monitor with interface-bound inner probe begins for {}", check.id);
@@ -8493,6 +8184,25 @@ mod tests {
         assert_eq!(result.status, CheckStatus::Up, "{}", result.message);
         assert_eq!(result.ip_version.as_deref(), Some("ipv4"));
         assert!(server.join().unwrap().to_ascii_lowercase().contains("host: service.example.invalid"));
+    }
+
+    #[test]
+    fn external_esp_needs_no_keys_and_cannot_confirm_an_unidentified_sa() {
+        let mut check = tunnel_config();
+        check.protocol = TunnelProtocol::Esp;
+        check.auto_create_interface = false;
+        check.interface = None;
+        check.local_outer = None;
+        check.outer_remote = None;
+        check.tunnel_key = None;
+        check.esp_cipher = EspCipher::AesCbcHmacSha256;
+        check.esp_key_derivation = EspKeyDerivation::HkdfSha256;
+        validate_tunnel_configuration(&check).unwrap();
+        let result = run_tunnel(&check, &Arc::new(Mutex::new(PersistedState::default())), 60);
+        assert_eq!(result.status, CheckStatus::Degraded);
+        assert_eq!(result.details.get("esp_watchdog_status"), Some(&json!("observing")));
+        check.auto_create_interface = true;
+        assert!(validate_tunnel_configuration(&check).is_err());
     }
 
     #[test]

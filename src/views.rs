@@ -517,7 +517,7 @@ fn render_admin_checks_section(
     {group_badge}
   </td>
   <td>{status}<div class="table-secondary">{latency}</div></td>
-  <td class="check-details"><p>{message}</p><details><summary>{details_label}</summary><div class="table-secondary"><code>{endpoint}</code><br><code>{check_id}</code></div></details></td>
+  <td class="check-details"><p>{message}</p>{watchdog}<details><summary>{details_label}</summary><div class="table-secondary"><code>{endpoint}</code><br><code>{check_id}</code></div></details></td>
   <td><time class="check-time" data-unix="{observed_at}">{observed_at}</time></td>
   <td class="actions-cell actions-cell--wide">
     <div class="actions-wrap actions-wrap--monitor">
@@ -547,6 +547,8 @@ fn render_admin_checks_section(
 </tr>"#,
                     label = html_escape(&row.label),
                     details_label = copy(lang,"جزئیات اتصال","Connection details"),
+                    watchdog = latest.filter(|_| tunnels && row.enabled)
+                        .map(|result| render_esp_watchdog(result, lang)).unwrap_or_default(),
                     check_id = html_escape(&row.check_id),
                     group_badge = group_badge,
                     kind = html_escape(display_kind_label(&row.kind)),

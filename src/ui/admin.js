@@ -605,6 +605,7 @@
         setInputValue('tunnel_key', definition.tunnel_key || '');
         setInputValue('esp_key_derivation', definition.esp_key_derivation || 'legacy');
         setInputValue('esp_cipher', definition.esp_cipher || 'legacy_aes_gcm');
+        setBooleanValue('esp_watchdog', definition.esp_watchdog !== false);
         if (monitorForm) monitorForm.dataset.savedEspCipher = definition.protocol === 'esp' ? (definition.esp_cipher || 'legacy_aes_gcm') : '';
         setInputValue('speedtest_token', definition.speedtest_token || '');
         setInputValue('speedtest_port', definition.speedtest_port || 5201);

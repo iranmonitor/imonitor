@@ -553,6 +553,10 @@ pub struct TunnelCheck {
     pub esp_key_derivation: EspKeyDerivation,
     #[serde(default)]
     pub esp_cipher: EspCipher,
+    /// Existing managed ESP checks already provision their own local state.
+    /// An external interface remains read-only regardless of this preference.
+    #[serde(default = "default_esp_watchdog")]
+    pub esp_watchdog: bool,
     #[serde(default)]
     pub tun_transport: Option<String>,
     #[serde(default)]
@@ -694,6 +698,10 @@ fn default_operstate() -> String {
 }
 
 fn default_auto_create_tunnel_interface() -> bool {
+    true
+}
+
+fn default_esp_watchdog() -> bool {
     true
 }
 

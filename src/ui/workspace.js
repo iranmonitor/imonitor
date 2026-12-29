@@ -322,10 +322,18 @@
     if (username) username.required = creating && (protocol === 'ssh' || protocol === 'reverse_ssh');
     const espCipher = field('esp_cipher');
     const espDerivation = field('esp_key_derivation');
+    const managedEsp = protocol === 'esp' && creating;
+    const observingEsp = protocol === 'esp' && (!creating || value('esp_watchdog') === '0');
+    wizard.querySelector('[data-esp-watchdog]').hidden = !managedEsp;
+    field('esp_watchdog').disabled = !managedEsp;
+    wizard.querySelector('[data-esp-external]').hidden = protocol !== 'esp' || creating;
+    wizard.querySelector('[data-setup-hint]').hidden = observingEsp;
+    wizard.querySelector('[data-observe-hint]').hidden = !observingEsp;
+    save.textContent = observingEsp ? save.dataset.saveObserve : save.dataset.saveDefault;
     const savedLegacyEsp = !!value('original_check_id') && wizard.dataset.savedEspCipher === 'legacy_aes_gcm';
     espCipher?.setCustomValidity(creating && protocol === 'esp' && value('esp_cipher') !== 'aes_cbc_hmac_sha256' && !savedLegacyEsp
       ? say('AES-GCM با کلید ثابت خودکار ساخته نمی‌شود. هر دو سمت را به AES-CBC/HMAC و HKDF مهاجرت دهید یا حالت بررسی اینترفیس با مدیریت IKE بیرونی را انتخاب کنید.', 'Static-key AES-GCM cannot be created automatically. Migrate both peers to AES-CBC/HMAC with HKDF, or check an externally IKE-managed interface.') : '');
-    espDerivation?.setCustomValidity(protocol === 'esp' && value('esp_cipher') === 'aes_cbc_hmac_sha256' && value('esp_key_derivation') !== 'hkdf_sha256'
+    espDerivation?.setCustomValidity(managedEsp && value('esp_cipher') === 'aes_cbc_hmac_sha256' && value('esp_key_derivation') !== 'hkdf_sha256'
       ? say('ESP خودکار به HKDF-SHA256 و کلید مشترک امن در هر دو سمت نیاز دارد.', 'Automatic ESP requires HKDF-SHA256 and a secure shared secret on both ends.') : '');
     const key = field('tunnel_key');
     if (key) {
