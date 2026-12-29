@@ -119,11 +119,12 @@ dependencies = [
 
 [[package]]
 name = "iranmonitor_node"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "argon2",
  "base64",
  "base64ct",
+ "libc",
  "ring",
  "serde",
  "serde_json",

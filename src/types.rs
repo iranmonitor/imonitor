@@ -35,6 +35,8 @@ pub struct AgentSnapshot {
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct PersistedState {
     #[serde(default)]
+    pub esp_alerts: std::collections::BTreeSet<String>,
+    #[serde(default)]
     pub tunnel_counters: BTreeMap<String, TunnelCounterState>,
     #[serde(default)]
     pub failure_counters: BTreeMap<String, FailureCounterState>,

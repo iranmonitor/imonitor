@@ -1,4 +1,5 @@
 mod app;
+mod profiles;
 mod app_types;
 mod config;
 mod db;

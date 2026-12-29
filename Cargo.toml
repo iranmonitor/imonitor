@@ -1,6 +1,6 @@
 [package]
 name = "iranmonitor_node"
-version = "2.1.0"
+version = "2.2.0"
 edition = "2021"
 description = "Free iMonitor monitoring and tunnel dashboard with guided setup and native diagnostics"
 license-file = "LICENSE"
@@ -22,4 +22,5 @@ base64 = "0.22.1"
 ring = "0.17.8"
 argon2 = "0.5.3"
 base64ct = "=1.6.0"
-socket2 = "0.5.10"
+socket2 = { version = "0.5.10", features = ["all"] }
+libc = "0.2"
