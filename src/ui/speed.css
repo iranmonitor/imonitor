@@ -1,0 +1,152 @@
+/* The shell owns modal positioning, focus management and themes. */
+#tunnelDiagnosticsModal .dialog-card {
+  width: min(1000px, calc(100vw - 32px));
+  padding: 20px;
+  border-radius: 14px;
+}
+#tunnelDiagnosticsModal .dialog-header {
+  flex-direction: row;
+  align-items: start;
+  margin-block-end: 16px;
+}
+#tunnelDiagnosticsModal .dialog-header h3 { margin: 0; }
+#tunnelDiagnosticsModal .dialog-header p { font-size: 13px; line-height: 1.5; margin: 5px 0 0; }
+#tunnelDiagnosticsModal button { width: auto; flex: none; min-height: 36px; }
+#tunnelDiagnosticsModal [hidden] { display: none !important; }
+[data-open-tunnel-diagnostics] svg { width: 17px; height: 17px; flex-shrink: 0; }
+
+.speed-workspace {
+  color: var(--text-main);
+  font-size: 14px;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+  container-type: inline-size;
+}
+.speed-workspace :where(div, label, fieldset, section, bdi, article, span) { min-width: 0; }
+.speed-workspace small,
+.speed-history-message,
+.speed-graph output { color: var(--text-soft); font-size: 12px; line-height: 1.55; }
+.speed-up { color: var(--secondary); }
+.speed-down { color: var(--primary); }
+.speed-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; }
+.speed-row :where(.speed-hint,.speed-summary) { flex: 1 1 240px; display: grid; gap: 3px; }
+.speed-form { margin: 0; }
+.speed-form fieldset {
+  border: 0;
+  margin: 0 0 12px;
+  padding: 0;
+  display: grid;
+  gap: 10px;
+  grid-template-columns: minmax(0,2fr) minmax(0,1.4fr) minmax(0,1fr) minmax(0,1fr) minmax(0,1fr);
+}
+.speed-form label { margin: 0; font-size: 13px; display: grid; grid-template-rows: 1fr auto; gap: 6px; }
+.speed-form label:first-child { grid-column: span 3; }
+.speed-form label:nth-child(4) { grid-column: span 2; }
+.speed-form input, .speed-form select {
+  width: 100%; min-width: 0; max-width: 100%; height: 38px; font-size: 14px; padding-block: 5px;
+}
+.speed-form select { text-overflow: ellipsis; }
+.speed-form :is(input,select):disabled { opacity: .72; }
+.speed-form button:not(.ghost) { padding-inline: 22px; }
+.speed-warning, .speed-errors {
+  margin-block-start: 8px; padding: 10px; color: var(--danger);
+  background: color-mix(in srgb, var(--danger) 7%, transparent);
+  border-inline-start: 3px solid; border-radius: 5px; white-space: pre-line;
+}
+.speed-result, .speed-history { border-block-start: 1px solid var(--border); margin-block-start: 16px; padding-block-start: 14px; }
+.speed-result { display: grid; gap: 12px; }
+.speed-summary bdi { font-weight: 600; }
+.speed-run { display: flex; align-items: center; gap: 12px; font-size: 13px; }
+.speed-run span { color: var(--primary); font-weight: 600; }
+.speed-run [data-state="failed"] { color: var(--danger); }
+.speed-run [data-state="cancelled"] { color: var(--text-soft); }
+.speed-run progress { accent-color: var(--primary); min-width: 10px; flex: auto; height: 8px; }
+.speed-run bdi { flex: none; }
+.speed-panel, .speed-transfers article {
+  border: 1px solid var(--border); border-radius: 10px; padding: 14px;
+  background: var(--bg-panel-soft); display: grid; gap: 14px;
+}
+.speed-panel { grid-template-columns: 208px minmax(0, 1fr); align-items: center; }
+.speed-meter {
+  position: relative; text-align: center; direction: ltr;
+  width: 190px; margin-inline: auto; max-width: 100%;
+}
+.speed-meter svg { display: block; width: 100%; height: auto; }
+.speed-meter path:last-child { stroke: currentColor; }
+@media (prefers-reduced-motion: no-preference) {
+  .speed-meter path:last-child { transition: stroke-dashoffset .45s ease-out; }
+}
+.speed-meter div { position: absolute; inset: 36% 0 auto; display: grid; justify-items: center; }
+.speed-meter bdi { color: var(--text-main); font-size: 23px; font-weight: 600; line-height: 1.2; }
+.speed-meter span { position: absolute; left: 2%; top: 77%; font-size: 11px; color: var(--text-soft); }
+.speed-meter span:last-of-type { right: 2%; left: auto; }
+.speed-meter strong { display: block; font-size: 13px; margin-block-start: 12px; }
+.speed-graph { padding-inline: 8px; }
+.speed-graph .speed-row { font-size: 13px; font-weight: 500; }
+.speed-graph small { margin-inline-start: auto; }
+.speed-graph canvas { display: block; width: 100%; height: 126px; margin-block: 7px; cursor: crosshair; }
+.speed-graph output { display: block; text-align: center; min-height: 19px; }
+.speed-ack { margin-block-start: -5px; }
+.speed-stats, .speed-resources { display: grid; grid-template-columns: repeat(4,minmax(0,1fr)); gap: 8px; }
+.speed-stats { padding-inline: 14px; }
+.speed-metric { display: grid; gap: 2px; align-content: start; }
+.speed-metric bdi { color: var(--text-main); font-size: 14px; font-weight: 500; }
+.speed-transfers { display: grid; gap: 12px; grid-template-columns: repeat(auto-fit,minmax(min(100%,320px),1fr)); }
+.speed-transfers article { grid-template-columns: repeat(3,minmax(0,1fr)); gap: 10px; }
+.speed-transfers .speed-row { grid-column: 1/-1; justify-content: space-between; }
+.speed-breakdown summary { font-size: 13px; color: var(--text-soft); cursor: pointer; padding: 4px 0; }
+.speed-resources { margin-block: 10px; }
+.speed-samples { max-height: 220px; overflow-y: auto; }
+.speed-samples div { display: grid; grid-template-columns: repeat(4,minmax(0,1fr)); border-block-start: 1px solid var(--border); padding: 6px 0; gap: 8px; font-size: 12px; }
+
+.speed-history h4 { font-size: 16px; margin: 0 auto 0 0; margin-inline: 0 auto; }
+.speed-history-message { margin: 4px 0 10px; }
+.speed-records { max-height: 360px; overflow-y: auto; }
+.speed-record {
+  display: grid; grid-template-columns: minmax(0,1fr) minmax(100px,auto) minmax(100px,auto) auto;
+  gap: 10px; align-items: center; border-block-start: 1px solid var(--border);
+  font-size: 13px; padding-block: 12px;
+}
+.speed-record-info { display: grid; gap: 3px; }
+.speed-record label { display: flex; align-items: center; gap: 5px; margin: 0; font-size: 13px; }
+.speed-record input[type="checkbox"] { width: 16px; height: 16px; margin: 0; padding: 0; accent-color: var(--primary); }
+#tunnelDiagnosticsModal .speed-record button { padding: 6px 10px; min-height: 32px; }
+.speed-record button:focus-visible { outline-offset: -2px; }
+.speed-comparison:not(:empty) { display: grid; gap: 12px; padding: 12px; margin-block-end: 12px; border-radius: 10px; background: var(--bg-panel-soft); }
+.speed-bars { display: grid; gap: 5px; font-size: 13px; }
+.speed-bars > div { display: grid; gap: 8px; grid-template-columns: 75px minmax(0,1fr) 72px; align-items: center; }
+.speed-bars span { height: 7px; border-radius: 2px; background: currentColor; }
+.speed-bars bdi { text-align: end; }
+.speed-bars > bdi { text-align: start; }
+
+@container (max-width: 750px) {
+  .speed-record { grid-template-columns: minmax(0,1fr) minmax(0,1fr) auto; }
+  .speed-record-info { grid-column: 1 / -1; }
+  .speed-form fieldset { grid-template-columns: repeat(3,minmax(0,1fr)); }
+  .speed-form label:first-child { grid-column: span 3; }
+  .speed-form label:nth-child(4) { grid-column: span 1; }
+  .speed-form label { align-items: end; }
+  .speed-panel { grid-template-columns: 190px minmax(0,1fr); }
+}
+@container (max-width: 560px) {
+  .speed-form fieldset { grid-template-columns: repeat(2,minmax(0,1fr)); }
+  .speed-form label:first-child { grid-column: span 2; }
+  .speed-form label:nth-child(4) { grid-column: span 2; }
+  .speed-form label:last-child { grid-column: span 2; }
+  .speed-form > .speed-row button { flex: 1 1 auto; }
+  .speed-panel { grid-template-columns: 1fr; }
+  .speed-graph { padding: 0; }
+  .speed-record { grid-template-columns: repeat(2,minmax(0,1fr)); }
+  .speed-record > .speed-row { grid-column: 1/-1; gap: 6px; justify-content: space-between; }
+  .speed-stats, .speed-resources, .speed-transfers article { grid-template-columns: repeat(2,minmax(0,1fr)); }
+  .speed-stats { padding: 0; }
+  .speed-graph canvas { height: 100px; }
+}
+@media (max-width: 620px) {
+  #tunnelDiagnosticsModal { padding: 8px; }
+  #tunnelDiagnosticsModal .dialog-card { padding: 14px; max-height: calc(100dvh - 16px); width: 100%; }
+  #tunnelDiagnosticsModal .dialog-header { gap: 6px; }
+  #tunnelDiagnosticsModal button { padding-inline: 12px; }
+  .speed-form input, .speed-form select { font-size: 16px; }
+}
