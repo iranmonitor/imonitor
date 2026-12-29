@@ -1,0 +1,58 @@
+.tunnel-wizard { container: wizard / inline-size; gap: 18px; }
+.tunnel-wizard [hidden] { display: none !important; }
+.tunnel-wizard :is(.wizard-step, .wizard-settings, .wizard-endpoint, .form-grid > *, .builder-mode-bar) { min-width: 0; }
+.tunnel-wizard .wizard-progress { grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 6px; margin: 0; }
+.tunnel-wizard .wizard-progress li { padding: 10px 4px; gap: 7px; font-weight: 500; line-height: 1.35; }
+.tunnel-wizard .wizard-progress li > span, .tunnel-wizard .wizard-node > span {
+  display: inline-grid; place-items: center; inline-size: 23px; aspect-ratio: 1;
+  flex: none; background: var(--bg-panel-soft); border: 1px solid var(--border);
+  font-size: 12px; border-radius: 8px; opacity: 1; font-weight: 600;
+}
+.tunnel-wizard .wizard-progress li[aria-current] > span, .tunnel-wizard .wizard-node > span {
+  background: color-mix(in srgb, var(--primary) 12%, transparent);
+  border-color: color-mix(in srgb, var(--primary) 48%, transparent); color: var(--primary);
+}
+.tunnel-wizard .wizard-progress .is-complete, .tunnel-wizard [data-tone="ok"] { color: var(--success, var(--primary)); }
+.tunnel-wizard [data-tone="warn"], .tunnel-wizard [data-security-warning] { color: var(--warn); }
+.tunnel-wizard [data-tone="error"] { color: var(--danger); }
+.wizard-endpoints, .wizard-review { display: grid; grid-template-columns: repeat(2, minmax(0,1fr)); gap: 14px; }
+.tunnel-wizard :is(.wizard-step,.wizard-settings,.wizard-endpoint) { display: grid; gap: 15px; align-content: start; }
+.wizard-endpoint, .wizard-review, .wizard-status {
+  border-radius: 12px; border: 1px solid var(--border); padding: 16px; margin: 0;
+  background: var(--bg-panel-soft); overflow-wrap: anywhere;
+}
+.wizard-review div { min-width: 0; }
+.wizard-review dt { font-size: 12px; color: var(--text-soft); }
+.wizard-review dd { margin: 4px 0 0; font-weight: 500; white-space: pre-wrap; unicode-bidi: plaintext; }
+.wizard-node, .wizard-inline, .wizard-switch { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+.wizard-switch { background: var(--bg-panel-soft); border: 1px solid var(--border); border-radius: 10px; padding: 3px; gap: 3px; }
+.tunnel-wizard :is(.wizard-inline, .wizard-switch, .input-action) button { width: auto; }
+.tunnel-wizard .wizard-switch button { background: transparent; border: 1px solid transparent; box-shadow: none; min-height: 30px; padding: 5px 10px; font-size: 12px; }
+.tunnel-wizard .wizard-switch button[aria-pressed=true] { background: var(--bg-panel); color: var(--primary); border-color: var(--border); }
+.tunnel-wizard .wizard-inline .field-hint { flex: 1 1 180px; margin: 0; }
+.tunnel-wizard input[type=file] { flex: 1 1 180px; min-width: 0; }
+.tunnel-wizard [data-clear-speed] input { width: 18px; min-height: auto; vertical-align: middle; margin-inline-end: 6px; }
+.tunnel-wizard :is(.field-hint, .guide-callout, .protocol-explainer, .wizard-status, .peer-guide) { overflow-wrap: anywhere; line-height: 1.6; }
+.tunnel-wizard :is(.field-hint,.wizard-review,.wizard-status):empty { display: none; }
+.tunnel-wizard [data-daemon-info], .tunnel-wizard .code-block { white-space: pre-wrap; word-break: break-word; }
+.tunnel-wizard .input-action { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+.tunnel-wizard .input-action input { flex: 1 1 180px; min-width: 0; }
+.tunnel-wizard select { text-overflow: ellipsis; max-width: 100%; }
+.tunnel-wizard [data-wizard-step] { scroll-margin-top: 100px; }
+.tunnel-wizard [data-wizard-step]:focus { outline: none; }
+.tunnel-wizard .wizard-actions { padding-top: 16px; margin-top: 0; }
+@container wizard (max-width: 610px) {
+  .tunnel-wizard :is(.wizard-endpoints, .form-grid, .preset-options) { grid-template-columns: minmax(0, 1fr); }
+  .tunnel-wizard .form-grid .span-2 { grid-column: 1; }
+  .tunnel-wizard .wizard-progress li { flex-direction: column; align-items: center; font-size: 11px; padding-inline: 0; text-align: center; }
+  .tunnel-wizard .builder-mode-bar { flex-direction: column; align-items: flex-start; gap: 8px; }
+  .tunnel-wizard .wizard-inline { gap: 8px; }
+  .tunnel-wizard .wizard-actions button { width: auto; }
+  .tunnel-wizard .wizard-actions { flex-wrap: wrap; }
+  .tunnel-wizard .wizard-endpoint { padding: 12px; }
+}
+@container wizard (max-width: 350px) {
+  .tunnel-wizard .wizard-progress li:not([aria-current]) { font-size: 0; }
+  .tunnel-wizard .wizard-progress li { overflow-wrap: anywhere; }
+  .tunnel-wizard .wizard-review { grid-template-columns: minmax(0,1fr); }
+}
