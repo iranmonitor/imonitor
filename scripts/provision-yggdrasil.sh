@@ -12,10 +12,13 @@ die() { printf '%s\n' "$*" >&2; exit 1; }
 iface=$1
 dir=$2
 [[ $iface =~ ^[a-zA-Z0-9_][a-zA-Z0-9_-]{0,14}$ ]] || die "Invalid interface name."
-case $iface in auto|none|dummy) die "Choose an explicit TUN name, such as ygg0.";; esac
+case $iface in lo|all|default|auto|none|dummy) die "Choose an explicit TUN name, such as ygg0.";; esac
+[[ -n $dir && $dir != - ]] || die "Choose a new directory in a trusted location."
 command -v yggdrasil >/dev/null || die "Install Yggdrasil 0.5.5 or later in the 0.5 series first."
 mkdir -m 0700 -- "$dir" || die "Choose a new directory in a trusted location."
-cd -- "$dir"
+cd -P -- "$dir"
+[[ $(stat -c '%u:%a' .) == 0:700 ]] || die "Output directory must be private and root-owned."
+mkdir -m 0700 -- a b
 cleanup() {
     # Only touch files created here, never walk an existing directory.
     rm -f -- a/node.key a/peer.pub b/node.key b/peer.pub a.ip b.ip
@@ -23,7 +26,6 @@ cleanup() {
 }
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
-mkdir -m 0700 -- a b
 
 generate() (
     cd -- "$1"
