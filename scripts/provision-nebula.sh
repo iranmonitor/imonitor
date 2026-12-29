@@ -9,7 +9,10 @@ fail() { printf '%s\n' "$*" >&2; exit 1; }
 [[ $# == 4 ]] || fail "Usage: $0 interface new-output-directory a_inner/30 b_inner/30"
 interface=$1
 out=$2
-[[ $interface =~ ^[a-zA-Z0-9_-]{1,15}$ ]] || fail "Invalid interface name"
+[[ $interface =~ ^[a-zA-Z0-9_][a-zA-Z0-9_-]{0,14}$ ]] || fail "Invalid interface name"
+case $interface in lo|all|default) fail "Reserved interface name" ;; esac
+# Avoid the special 'cd -' destination and ambiguous output paths.
+[[ -n $out && $out != - ]] || fail "Provide a new output directory"
 
 private_host() {
     local re='^(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})/30$'
@@ -25,7 +28,7 @@ network=$(private_host "$3") || fail "Use a private IPv4 /30 host for endpoint a
 other=$(private_host "$4") || fail "Use a private IPv4 /30 host for endpoint b"
 [[ $network == "$other" && $3 != "$4" ]] || fail "Select both usable addresses of one /30"
 (( EUID == 0 )) || fail "Run as root in a protected offline directory"
-for tool in nebula-cert sha256sum date cat chmod cp mkdir rm rmdir; do
+for tool in nebula-cert sha256sum date cat chmod cp mkdir rm rmdir stat; do
     command -v "$tool" >/dev/null || fail "Missing tool: $tool"
 done
 
@@ -36,6 +39,7 @@ if [[ $help == *-version* ]]; then version=(-version 1); fi
 
 mkdir -m 0700 -- "$out" || fail "Choose a new output directory under a trusted parent"
 cd -P -- "$out"
+[[ $(stat -c '%u:%a' .) == 0:700 ]] || fail "Output directory must be root-owned and private"
 cleanup() {
     rm -f -- ca.key ca.crt
     if [[ ${complete:-0} != 1 ]]; then
