@@ -17,6 +17,10 @@ mod views;
 mod ads;
 mod speedtest;
 
+#[cfg(all(test, target_os = "linux"))]
+#[path = "../tests/fixtures/esp-speed.rs"]
+mod esp_speed;
+
 use std::process;
 
 fn main() {
