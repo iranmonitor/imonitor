@@ -1,14 +1,20 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 410 96" fill="none" role="img" aria-labelledby="imonitorWordmarkTitle"><title id="imonitorWordmarkTitle">iMonitor</title>
-  <defs>
-    <linearGradient id="imonitorSurface" x1="8" y1="4" x2="87" y2="92" gradientUnits="userSpaceOnUse"><stop stop-color="#28384d"/><stop offset="1" stop-color="#101b2d"/></linearGradient>
-    <linearGradient id="imonitorLight" x1="17" y1="32" x2="78" y2="67" gradientUnits="userSpaceOnUse"><stop stop-color="#8af1e7"/><stop offset=".52" stop-color="#61d6d6"/><stop offset="1" stop-color="#8bafff"/></linearGradient>
-  </defs>
-  <rect x="1" y="1" width="94" height="94" rx="26" fill="url(#imonitorSurface)" stroke="#a6c0dc" stroke-opacity=".23" stroke-width="1.5"/>
-  <path d="M16 48c7-12 18-19 32-19s25 7 32 19c-7 12-18 19-32 19S23 60 16 48Z" fill="#75dedc" fill-opacity=".05" stroke="url(#imonitorLight)" stroke-width="3.2" stroke-linejoin="round"/>
-  <circle cx="48" cy="48" r="12.5" stroke="url(#imonitorLight)" stroke-width="3.2"/>
-  <circle cx="48" cy="48" r="5.5" fill="url(#imonitorLight)"/>
-  <circle cx="51" cy="44" r="2.2" fill="#e1fffc"/>
-  <path d="M48 17v5M48 74v5" stroke="#8fcce1" stroke-opacity=".6" stroke-width="2.4" stroke-linecap="round"/>
-  <circle cx="48" cy="17" r="2.5" fill="#88e7dd"/>
-  <circle cx="48" cy="79" r="2.5" fill="#8aaeff"/>
-<text x="118" y="63" fill="#e9f3fc" font-family="IBM Plex Sans, sans-serif" font-weight="300" font-size="52" letter-spacing="-1.8">iMonitor</text></svg>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 410 100" role="img" aria-labelledby="wordmark-title">
+  <title id="wordmark-title">iMonitor</title>
+  <g transform="translate(0 2)">
+    <rect width="96" height="96" rx="24" fill="#0B2033"/>
+    <path d="M22 70V52L48 26V70L74 44V70" fill="none" stroke="#4CE2C1" stroke-width="12" stroke-linejoin="round" stroke-linecap="round"/>
+    <circle cx="22" cy="26" r="7.5" fill="#65C5FF"/>
+  </g>
+  <g fill="#ECF6FB" transform="translate(6) scale(.95 1)" fill-rule="evenodd">
+    <circle cx="123" cy="25" r="6"/>
+    <path d="M118 36H128V78H118Z"/>
+    <path d="M138 78V22H149L165 49L181 22H192V78H182V39L168 63H162L148 39V78Z"/>
+    <path d="M221 35C234 35 242 44 242 57S234 79 221 79S200 70 200 57S208 35 221 35ZM221 44C214 44 210 49 210 57S214 70 221 70S232 65 232 57S228 44 221 44Z"/>
+    <path d="M249 78V36H259V42C262 37 267 35 273 35C283 35 288 42 288 52V78H278V54C278 47 275 44 269 44C263 44 259 48 259 55V78Z"/>
+    <circle cx="302" cy="25" r="6"/>
+    <path d="M297 36H307V78H297Z"/>
+    <path d="M320 45H313V36H320V25H330V36H342V45H330V63C330 68 332 70 336 70C338 70 340 69 342 68V77C340 78 337 79 334 79C324 79 320 74 320 65Z"/>
+    <path d="M368 35C381 35 389 44 389 57S381 79 368 79S347 70 347 57S355 35 368 35ZM368 44C361 44 357 49 357 57S361 70 368 70S379 65 379 57S375 44 368 44Z"/>
+    <path d="M396 78V36H406V44C409 38 414 35 422 35V46C412 45 406 50 406 60V78Z"/>
+  </g>
+</svg>

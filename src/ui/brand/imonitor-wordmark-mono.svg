@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 410 100" role="img" aria-labelledby="wordmark-title">
+  <title id="wordmark-title">iMonitor</title>
+  <g transform="translate(0 2)">
+    <path d="M22 70V52L48 26V70L74 44V70" fill="none" stroke="#000000" stroke-width="12" stroke-linejoin="round" stroke-linecap="round"/>
+    <circle cx="22" cy="26" r="7.5" fill="#000000"/>
+  </g>
+  <g fill="#000000" transform="translate(6) scale(.95 1)" fill-rule="evenodd">
+    <circle cx="123" cy="25" r="6"/>
+    <path d="M118 36H128V78H118Z"/>
+    <path d="M138 78V22H149L165 49L181 22H192V78H182V39L168 63H162L148 39V78Z"/>
+    <path d="M221 35C234 35 242 44 242 57S234 79 221 79S200 70 200 57S208 35 221 35ZM221 44C214 44 210 49 210 57S214 70 221 70S232 65 232 57S228 44 221 44Z"/>
+    <path d="M249 78V36H259V42C262 37 267 35 273 35C283 35 288 42 288 52V78H278V54C278 47 275 44 269 44C263 44 259 48 259 55V78Z"/>
+    <circle cx="302" cy="25" r="6"/>
+    <path d="M297 36H307V78H297Z"/>
+    <path d="M320 45H313V36H320V25H330V36H342V45H330V63C330 68 332 70 336 70C338 70 340 69 342 68V77C340 78 337 79 334 79C324 79 320 74 320 65Z"/>
+    <path d="M368 35C381 35 389 44 389 57S381 79 368 79S347 70 347 57S355 35 368 35ZM368 44C361 44 357 49 357 57S361 70 368 70S379 65 379 57S375 44 368 44Z"/>
+    <path d="M396 78V36H406V44C409 38 414 35 422 35V46C412 45 406 50 406 60V78Z"/>
+  </g>
+</svg>
