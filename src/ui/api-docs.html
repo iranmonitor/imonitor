@@ -1,0 +1,93 @@
+<section id="api-docs" aria-label="iMonitor API">
+  <header class="api-bar">
+    <nav aria-label="API">
+      <button type="button" data-panel="reference" aria-pressed="true" data-fa="مرجع API">Reference</button>
+      <button type="button" data-panel="guide" aria-pressed="false" data-fa="شروع سریع">Quickstart</button>
+      <button type="button" data-panel="keys" aria-pressed="false" data-fa="توکن‌های دسترسی">Access tokens</button>
+    </nav>
+    <div class="api-actions">
+      <button class="ghost" type="button" id="api-matrix" disabled data-fa="جدول دسترسی CSV">Permissions CSV</button>
+      <a href="/api/v1/openapi.json" download="imonitor-openapi.json" class="ghost">
+        <svg aria-hidden="true" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 3v13m-5-5 5 5 5-5M4 15v6h16v-6"/></svg>
+        OpenAPI 3.1
+      </a>
+    </div>
+  </header>
+  <div id="api-loading" class="card section-card" role="status" data-fa="در حال دریافت مستندات…">Loading API documentation…</div>
+  <div id="api-reference" class="api-columns" hidden>
+    <aside class="api-index card section-card">
+      <label for="api-search" data-fa="جستجوی عملیات">Find an endpoint</label>
+      <input id="api-search" type="search" autocomplete="off" placeholder="Path, operation, scope…" aria-controls="api-routes">
+      <nav id="api-routes" aria-label="Endpoints" dir="ltr"></nav>
+    </aside>
+    <article id="api-operation" class="card section-card" dir="ltr" tabindex="-1" aria-label="Operation"></article>
+  </div>
+  <div id="api-guide" class="card section-card" dir="ltr" lang="en" hidden>
+    <h2>Connect to your node</h2>
+    <p>Requests in the reference use this signed-in admin session. For automation, create a short-lived token under <button class="api-link" type="button" data-go="keys">Access tokens</button>. Select just the permissions required by your integration. Set <code>IMONITOR_URL</code> to the HTTPS origin without a trailing slash and load <code>IMONITOR_TOKEN</code> from a secret manager. Keep tokens out of URLs, logs and browser storage.</p>
+    <pre>curl --fail-with-body "$IMONITOR_URL/api/v1/auth/me" \
+  -H "Authorization: Bearer $IMONITOR_TOKEN"</pre>
+    <p>For administrator automation, <code>POST /auth/login</code> returns a one-hour bearer. Revoke it with <code>POST /auth/logout</code>. A delegated token cannot issue more tokens. Cookie-authenticated writes require <code>X-iMonitor-Request: 1</code>.</p>
+    <h3>Read a page of checks</h3>
+    <p>Use <code>GET /monitors?limit=25&amp;offset=0&amp;order=asc&amp;sort=id</code>. Read <code>data.items</code> and increase <code>offset</code> by the number received until you reach <code>data.total</code>. Use <code>q</code> to search. Pages contain up to 100 rows.</p>
+    <h3>Register a server</h3>
+    <p>Choose an enabled ICMP or TCP monitor with a fixed peer IP in <code>GET /monitors</code>. Send its ID to <code>POST /servers</code> with a name and optional location. Use the returned server ID for <code>POST /servers/{id}/connectivity</code>. Remote registrations track availability. CPU and memory require the local agent. For its last day of samples, use <code>GET /servers/local/history?points=120</code>.</p>
+    <h3>Stage a tunnel on both nodes</h3>
+    <p>Read <code>GET /protocols</code> and compare requirements on both peers. Use the example in <code>POST /tunnels/validate</code>, set <code>enabled</code> to false and supply your addresses. Mirror local and remote addresses on the other peer. After validating each side, send the same bodies to <code>POST /tunnels</code>. Start each end via <code>POST /tunnels/{id}/start</code>. Check <code>GET /tunnels/{id}/health</code> after the next interval and run <code>POST /tunnels/{id}/test</code> for peer evidence.</p>
+    <h3>Run and compare speed tests</h3>
+    <p>Configure matching, unique test credentials on the managed pair. Use <code>POST /speed-tests</code> with your check ID and a bandwidth cap. Follow <code>GET /speed-tests/{id}</code> until the job finishes or use <code>POST /speed-tests/{id}/cancel</code>. For a direct comparison, authorize the direct listener first and repeat with <code>path</code> set to <code>direct</code>. Use <code>GET /speed-tests/compare?left=FIRST&amp;right=SECOND</code>.</p>
+    <h3>Subscribe to live events</h3>
+    <p>Use the panel session with a matching Origin, or send an Authorization bearer from a non-browser WebSocket client. Subscribe again after reconnecting and refresh history for missed intervals. The server sends snapshots without replay. Respond to heartbeat pings. Limit each socket to 12 topics and JSON frames to 4096 bytes.</p>
+    <pre>const ws = new WebSocket(new URL('/api/v1/events',
+  location.origin.replace(/^http/, 'ws')));
+ws.onopen = () =&gt; ws.send(JSON.stringify({
+  op: 'subscribe', topics: ['system']
+}));
+ws.onmessage = ({data}) =&gt; {
+  const event = JSON.parse(data);
+  if (event.type === 'event') console.log(event.topic, event.at);
+};</pre>
+    <p><code>system</code> requires <code>monitoring:read</code>. For <code>checks</code>, <code>alerts</code> or <code>activity</code>, add <code>tunnels:read</code>. For <code>speed:JOB_ID</code> use <code>speed:read</code>. Send <code>unsubscribe</code> with the same topic list to leave.</p>
+    <h3>Handle faults and retries</h3>
+    <p>Review <code>GET /alerts</code> and <code>GET /incidents</code>. Change the failure threshold via <code>PATCH /alerts/rules</code>. Check each response’s <code>request_id</code>. Rate limits are 120 requests per minute per credential, 600 per source and 10 login attempts per source. A reverse proxy shares a source quota. On 429 wait for <code>Retry-After</code>.</p>
+    <p>For operations supporting <code>Idempotency-Key</code>, supply a unique key per change. Use the same credential, path, query and exact body bytes when retrying within 24 hours. On 409, inspect the resource before sending another request.</p>
+  </div>
+  <div id="api-keys" class="api-columns" hidden>
+    <form class="card section-card" id="api-issue" autocomplete="off">
+      <h2 data-fa="ساخت توکن">Create token</h2>
+      <label for="api-key-name" data-fa="نام">Name</label>
+      <input id="api-key-name" type="text" required maxlength="80" placeholder="Status integration">
+      <label for="api-lifetime" data-fa="مدت اعتبار">Expires in</label>
+      <select id="api-lifetime">
+        <option value="3600" data-fa="۱ ساعت">1 hour</option>
+        <option value="86400" selected data-fa="۱ روز">1 day</option>
+        <option value="604800" data-fa="۷ روز">7 days</option>
+        <option value="2592000" data-fa="۳۰ روز">30 days</option>
+        <option value="7776000" data-fa="۹۰ روز">90 days</option>
+      </select>
+      <fieldset>
+        <legend data-fa="مجوزها">Permissions</legend>
+        <div id="api-scopes" dir="ltr"></div>
+      </fieldset>
+      <button type="submit" data-fa="ایجاد توکن">Issue token</button>
+      <p id="api-issue-status" role="status"></p>
+    </form>
+    <div class="card section-card">
+      <div class="api-row">
+        <h2 data-fa="توکن‌های فعال">Active tokens</h2>
+        <button type="button" class="ghost" id="api-keys-refresh" data-fa="بارگذاری مجدد">Refresh</button>
+      </div>
+      <p data-fa="حداقل دسترسی مورد نیاز را انتخاب کنید. مقدار توکن فقط یک‌بار نمایش داده می‌شود.">Grant only the permissions an integration needs. Each secret is shown once.</p>
+      <div id="api-key-list" aria-live="polite"></div>
+    </div>
+  </div>
+  <dialog id="api-secret" aria-labelledby="api-secret-title">
+    <h2 id="api-secret-title" data-fa="ذخیره توکن جدید">Save your new token</h2>
+    <p data-fa="توکن را در مخزن امن ذخیره کنید. این پنجره بعد از یک دقیقه بسته می‌شود.">Store this secret in your password manager. It disappears when you close this window or after one minute.</p>
+    <code id="api-secret-value" dir="ltr"></code>
+    <div class="api-row">
+      <button class="ghost" type="button" id="api-secret-copy" data-fa="کپی">Copy token</button>
+      <button type="button" id="api-secret-done" data-fa="بستن">Done</button>
+    </div>
+  </dialog>
+</section>
