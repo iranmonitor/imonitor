@@ -2,15 +2,36 @@
 Description=iMonitor free monitoring and tunnel panel
 After=network-online.target
 Wants=network-online.target
+StartLimitIntervalSec=300
+StartLimitBurst=5
 
 [Service]
 Type=simple
 WorkingDirectory=/opt/imonitor/runtime
-ExecStart=/opt/imonitor/bin/imonitor serve --db /opt/imonitor/runtime/iranmonitor.db --data-dir /opt/imonitor/runtime --listen 0.0.0.0:6060
-Restart=always
+ExecStart=/opt/imonitor/bin/imonitor serve --db /opt/imonitor/runtime/iranmonitor.db --data-dir /opt/imonitor/runtime --listen 127.0.0.1:6060
+Restart=on-failure
 RestartSec=5
+TimeoutStopSec=30
+KillMode=control-group
+UMask=0077
+TasksMax=512
+MemoryHigh=65%
+CPUWeight=80
+LimitNOFILE=16384
+LimitCORE=0
+LogRateLimitIntervalSec=30
+LogRateLimitBurst=300
 User=root
 Group=root
+PrivateTmp=true
+ProtectHome=true
+ProtectControlGroups=true
+ProtectKernelLogs=true
+ProtectKernelModules=true
+ProtectSystem=full
+ReadWritePaths=/opt/imonitor/runtime
+RestrictSUIDSGID=true
+LockPersonality=true
 
 [Install]
 WantedBy=multi-user.target

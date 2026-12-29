@@ -2,12 +2,12 @@
 set -euo pipefail
 
 APP_NAME="imonitor"
-APP_VERSION="2.1.0"
+APP_VERSION="2.2.0"
 IMONITOR_GITHUB_REPOSITORY="${IMONITOR_GITHUB_REPOSITORY:-iranmonitor/imonitor}"
 IMONITOR_RELEASE_TAG="${IMONITOR_RELEASE_TAG:-v${APP_VERSION}}"
 INSTALLER_URL=""
 DOWNLOAD_BASE_URL=""
-TOOLS_BASE_URL="https://iranmonitor.net/download/imonitor"
+PROTOCOLS=(openvpn fastd nebula tinc yggdrasil)
 INSTALL_ROOT="/opt/imonitor"
 BIN_DIR="${INSTALL_ROOT}/bin"
 RUNTIME_DIR="${INSTALL_ROOT}/runtime"
@@ -19,9 +19,10 @@ VENDOR_SYSTEMD_DIR="/lib/systemd/system"
 INITD_DIR="/etc/init.d"
 SYSTEMD_UNIT="${SYSTEMD_DIR}/${SERVICE_NAME}.service"
 OPENRC_SCRIPT="${INITD_DIR}/${SERVICE_NAME}"
-LISTEN_ADDR="${IMONITOR_LISTEN_ADDR:-0.0.0.0:6060}"
+LISTEN_ADDR="${IMONITOR_LISTEN_ADDR:-127.0.0.1:6060}"
 ADMIN_USER="${IMONITOR_ADMIN_USER:-admin}"
 ADMIN_PASSWORD="${IMONITOR_ADMIN_PASSWORD:-}"
+unset IMONITOR_ADMIN_PASSWORD
 ASKED_FOR_SETUP=0
 EXISTING_INSTALL=0
 DETECTED_SERVICE_NAME=""
@@ -30,25 +31,14 @@ DETECTED_BINARY_PATH=""
 BACKUP_DIR=""
 SERVICE_STOPPED=0
 BINARY_REPLACED=0
+ACTIVATION_STARTED=0
+WAS_ACTIVE=0
+INSTALL_LOCK=/run/imonitor-install.lock
 ASCII_ART="$(cat <<'EOF'
-================================================================================
-                                ≠≈∞∞∞≈                                      
-                        ∞≈≈≈≈∞≈=÷÷÷÷÷=≠≈√√∞∞∞   π  √                        
-                  ≈≈≈≈≈≠=÷÷÷=≠≈≈≈≈∞∞∞∞∞∞≈≠==≠≈√≈∞ -∞√π∞√√√                  
-              ≠≠==××==≈≠≈≠≈∞              ≈≈∞≈≠÷=≠=  ≈≠==≠≈√√√              
-           ≈≠=÷×÷=≠≠≈                         √≈≠÷÷≠≈  ≈√≈≠÷÷≠≈√=           
-       =≠≠=÷×÷=≠≠-    =≠≈∞√        π≈∞∞∞≈∞∞√    ∞≠=÷≠=    π√≈≠==≠∞√√        
-     ==÷××÷==≠      ≈≠÷÷÷≠         ∞=÷×÷÷÷÷=≈√    ≈÷÷÷≈      ∞∞∞≈≠÷≠∞∞√     
-   ≠=÷×××=≠         ≠×××=   ≠≈≈≠≠≠  -÷×÷÷×÷÷÷=∞   ≠÷÷÷=√         √≠÷÷÷≠∞÷   
- ≈≠÷××-×-          ÷=×××=   ≠×××÷=≠≠÷×÷×××÷××÷∞   ≈÷÷÷÷≈          ÷=÷÷÷=∞   
-   =÷÷××÷==         =×××=   ≈=÷××××××÷××÷××÷÷=∞   ≠÷÷÷=∞        ≠≈≠÷÷=≈∞√   
-     ===÷×÷÷=≠      ≠÷××÷=    ≠=÷××××××××××÷≠≠    ≠÷=≈∞      √∞≈≠=÷≠∞∞      
-        ==÷÷×÷÷==÷   ÷÷÷×÷=     ≠≠≠≠≠≠≠≈≠≈≠≈    π∞∞≈∞     ∞∞≈=÷÷=≈∞≈        
-           ≠==÷××÷===  =÷×÷=≠                         √∞≈≠=÷÷=≠∞∞           
-              ÷==÷÷×÷÷× -÷÷×÷=≠==÷             ≠==≈≈≈≠=÷÷=≠≈≈               
-                  ====≠≠÷  ×≠≠=÷÷÷=≠≠≠≠≠≈≠≠≠≈≠÷÷÷×÷=≠≈≈≈≠≠                  
-                        =≠≠    ≠≠=≠≠=÷÷×××÷=≠≈≠≠≠≠≠                         
-================================================================================
+      o       /\      /\
+          |  /  \    /  \        iMonitor
+          | /    \  /    \       Network operations
+      ----+/      \/      +----
 EOF
 )"
 
@@ -78,12 +68,10 @@ set_download_endpoint() {
     iranmonitor.net|iranmonitor|2)
       IMONITOR_DOWNLOAD_ENDPOINT="iranmonitor.net"
       DOWNLOAD_BASE_URL="https://${IMONITOR_DOWNLOAD_ENDPOINT}/download/imonitor"
-      TOOLS_BASE_URL="${DOWNLOAD_BASE_URL}"
       ;;
     irnmo.ir|irnmo|3)
       IMONITOR_DOWNLOAD_ENDPOINT="irnmo.ir"
       DOWNLOAD_BASE_URL="https://${IMONITOR_DOWNLOAD_ENDPOINT}/download/imonitor"
-      TOOLS_BASE_URL="${DOWNLOAD_BASE_URL}"
       ;;
     *)
       return 1
@@ -125,7 +113,7 @@ trim() {
 }
 
 print_banner() {
-  printf '%s\n' "${ASCII_ART}" | awk -v start="1e3e87" -v end="5fbfcf" '
+  printf '%s\n' "${ASCII_ART}" | awk -v start="4ce2c1" -v end="65c5ff" '
     function hex2dec(h,    value, i) {
       value = 0;
       for (i = 1; i <= length(h); i++) {
@@ -176,7 +164,7 @@ print_banner() {
         printf "\033[0m\n";
       }
     }'
-  printf '\033[38;2;30;62;135miMonitor V%s Installer\033[0m\n\n' "${APP_VERSION}"
+  printf '\033[38;2;76;226;193miMonitor V%s Installer\033[0m\n\n' "${APP_VERSION}"
   print_community_links
 }
 
@@ -184,11 +172,7 @@ need_root() {
   if [ "$(id -u)" -eq 0 ]; then
     return 0
   fi
-  if command -v sudo >/dev/null 2>&1; then
-    log "root access is required; retrying with sudo"
-    exec sudo -E bash -c "$(curl -fsSL "${INSTALLER_URL}")"
-  fi
-  fail "please run this installer as root"
+  fail "run a verified copy of this installer with sudo bash"
 }
 
 detect_arch() {
@@ -276,7 +260,10 @@ detect_existing_install() {
       active_file="${candidate}"
     fi
   done
-  [ -z "${active_file}" ] || service_file="${active_file}"
+  if [ -n "${active_file}" ]; then
+    service_file="${active_file}"
+    WAS_ACTIVE=1
+  fi
 
   if [ -n "${service_file}" ]; then
     DETECTED_SERVICE_FILE="${service_file}"
@@ -377,22 +364,22 @@ write_cli_launcher() {
   local target_binary_path="$1"
   if [ "${target_binary_path}" = "${CLI_LAUNCHER}" ]; then return 0; fi
   mkdir -p "$(dirname "${CLI_LAUNCHER}")"
-  rm -f "${CLI_LAUNCHER}"
-  cat > "${CLI_LAUNCHER}" <<EOF
-#!/usr/bin/env bash
-exec "${target_binary_path}" "\$@"
-EOF
-  chmod 0755 "${CLI_LAUNCHER}"
+  printf '#!/usr/bin/env bash\nexec %q "$@"\n' "${target_binary_path}" > "${INSTALL_TMP_DIR}/launcher"
+  atomic_install_binary "${INSTALL_TMP_DIR}/launcher" "${CLI_LAUNCHER}"
 }
 
 cache_local_installer() {
   local local_installer="${INSTALL_ROOT}/install.sh" source_file="${BASH_SOURCE[0]:-}"
   if [ -n "${source_file}" ] && [ -r "${source_file}" ]; then
-    cat "${source_file}" > "${local_installer}"
+    atomic_install_binary "${source_file}" "${local_installer}" 0700
   else
-    curl -fsSL "${INSTALLER_URL}" -o "${local_installer}" || return 0
+    # A piped installer has no trustworthy file to copy. Cache a verified
+    # release member only, never an unchecked second download.
+    if fetch_release "${INSTALLER_URL}" "${INSTALL_TMP_DIR}/install.sh"; then
+      verify_bundle install.sh "${INSTALL_TMP_DIR}"
+      atomic_install_binary "${INSTALL_TMP_DIR}/install.sh" "${local_installer}" 0700
+    fi
   fi
-  chmod 0700 "${local_installer}"
 }
 
 wait_for_apt_locks() {
@@ -430,36 +417,6 @@ wait_for_apt_locks() {
   return 0
 }
 
-download_fallback_binary() {
-  local name="$1"
-  local target="$2"
-  local url="${TOOLS_BASE_URL}/${name}"
-
-  mkdir -p "$(dirname "${target}")"
-  if curl -fsSL "${url}" -o "${target}"; then
-    chmod 0755 "${target}"
-    chown root:root "${target}" 2>/dev/null || true
-    log "installed hosted fallback: ${name}"
-    return 0
-  fi
-  return 1
-}
-
-ensure_fallback_tools() {
-  local missing=()
-
-  if ! command -v bpftool >/dev/null 2>&1 || ! bpftool version >/dev/null 2>&1; then
-    if ! download_fallback_binary "bpftool-amd64" "/usr/local/sbin/bpftool"; then
-      missing+=("bpftool")
-    fi
-  fi
-
-  if [ "${#missing[@]}" -gt 0 ]; then
-    printf '\033[0;31m[iMonitor] warning: these hosted fallback tools could not be installed:\n' >&2
-    printf '\033[0;31m - %s\033[0m\n' "${missing[@]}" >&2
-  fi
-}
-
 install_packages() {
   local pm="$1"
   local failed=()
@@ -474,7 +431,7 @@ install_packages() {
       if ! apt-get update -y; then
         printf '\033[0;31m[iMonitor] warning: apt-get update failed; continuing with the existing package metadata.\033[0m\n' >&2
       fi
-      pkgs=(ca-certificates curl unzip sqlite3 iproute2 iputils-ping iptables dnsutils openssh-client openssh-server sshpass socat ptunnel-ng procps wireguard-tools bpftool)
+      pkgs=(ca-certificates curl unzip zip sqlite3 iproute2 iputils-ping iptables dnsutils openssh-client sshpass socat ptunnel-ng procps wireguard-tools bpftool)
       if ! apt-get install -y "${pkgs[@]}"; then
         for pkg in "${pkgs[@]}"; do
           if ! apt-get install -y "${pkg}" >/dev/null 2>&1; then
@@ -491,7 +448,7 @@ install_packages() {
       fi
       ;;
     dnf)
-      pkgs=(ca-certificates curl unzip sqlite iproute iputils iptables bind-utils openssh-clients openssh-server socat procps-ng wireguard-tools bpftool)
+      pkgs=(ca-certificates curl unzip zip sqlite iproute iputils iptables bind-utils openssh-clients socat procps-ng wireguard-tools bpftool)
       if ! dnf install -y "${pkgs[@]}"; then
         for pkg in "${pkgs[@]}"; do
           if ! dnf install -y "${pkg}" >/dev/null 2>&1; then
@@ -501,7 +458,7 @@ install_packages() {
       fi
       ;;
     yum)
-      pkgs=(ca-certificates curl unzip sqlite iproute iputils iptables bind-utils openssh-clients openssh-server socat procps-ng wireguard-tools bpftool)
+      pkgs=(ca-certificates curl unzip zip sqlite iproute iputils iptables bind-utils openssh-clients socat procps-ng wireguard-tools bpftool)
       if ! yum install -y "${pkgs[@]}"; then
         for pkg in "${pkgs[@]}"; do
           if ! yum install -y "${pkg}" >/dev/null 2>&1; then
@@ -514,7 +471,7 @@ install_packages() {
       if ! zypper --non-interactive refresh; then
         printf '\033[0;31m[iMonitor] warning: zypper refresh failed; continuing with the existing package metadata.\033[0m\n' >&2
       fi
-      pkgs=(ca-certificates curl unzip sqlite3 iproute2 iputils iptables bind-utils openssh-clients openssh socat procps wireguard-tools bpftool)
+      pkgs=(ca-certificates curl unzip zip sqlite3 iproute2 iputils iptables bind-utils openssh-clients socat procps wireguard-tools bpftool)
       if ! zypper --non-interactive install "${pkgs[@]}"; then
         for pkg in "${pkgs[@]}"; do
           if ! zypper --non-interactive install "${pkg}" >/dev/null 2>&1; then
@@ -524,17 +481,17 @@ install_packages() {
       fi
       ;;
     pacman)
-      pkgs=(ca-certificates curl unzip sqlite iproute2 iputils iptables bind openssh socat procps-ng wireguard-tools bpftool)
-      if ! pacman -Sy --noconfirm "${pkgs[@]}"; then
+      pkgs=(ca-certificates curl unzip zip sqlite iproute2 iputils iptables bind openssh socat procps-ng wireguard-tools bpftool)
+      if ! pacman -S --needed --noconfirm "${pkgs[@]}"; then
         for pkg in "${pkgs[@]}"; do
-          if ! pacman -Sy --noconfirm "${pkg}" >/dev/null 2>&1; then
+          if ! pacman -S --needed --noconfirm "${pkg}" >/dev/null 2>&1; then
             failed+=("${pkg}")
           fi
         done
       fi
       ;;
     apk)
-      pkgs=(ca-certificates curl unzip sqlite iproute2 iputils iptables bind-tools openssh-client openssh-server socat procps wireguard-tools bpftool openrc)
+      pkgs=(ca-certificates curl unzip zip sqlite iproute2 iputils iptables bind-tools openssh-client socat procps wireguard-tools bpftool openrc)
       if ! apk add --no-cache "${pkgs[@]}"; then
         for pkg in "${pkgs[@]}"; do
           if ! apk add --no-cache "${pkg}" >/dev/null 2>&1; then
@@ -554,28 +511,157 @@ install_packages() {
     printf '\033[0;31mPlease install them manually if you need related features.\033[0m\n' >&2
   fi
 
-  ensure_fallback_tools
+  if ! command -v bpftool >/dev/null 2>&1 || ! bpftool version >/dev/null 2>&1; then
+    log "warning: install the distribution's matching bpftool before using the XDP engine"
+  fi
+}
+
+fetch_release() {
+  curl -q -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 10 \
+    --max-time 180 --retry 2 --retry-max-time 240 "$1" -o "$2"
+}
+
+acquire_install_lock() {
+  command -v flock >/dev/null 2>&1 || fail "install util-linux (flock) before upgrading"
+  exec 9>"$INSTALL_LOCK"
+  flock -n 9 || fail "another iMonitor installer is running"
+}
+
+check_core_dependencies() {
+  local tool
+  for tool in curl sha256sum unzip tar sqlite3 ip ping timeout; do
+    command -v "$tool" >/dev/null 2>&1 || fail "required tool $tool unavailable. Install it before upgrading"
+  done
+  sqlite3 -batch -json :memory: "SELECT json_valid('{}');" >/dev/null 2>&1 ||
+    fail "install SQLite CLI with -json and JSON functions"
+  ip -Version >/dev/null 2>&1 || fail "iproute2 is required"
+}
+
+read_database() {
+  sqlite3 -batch -readonly -cmd '.timeout 5000' "$DB_PATH" "$1"
+}
+
+validate_existing_database() {
+  [ "$EXISTING_INSTALL" -eq 1 ] || return 0
+  local integrity
+  [ ! -L "$DB_PATH" ] || fail "point the service directly at the database before upgrading (symlink detected)"
+  integrity="$(read_database 'PRAGMA quick_check(1);')" &&
+    [ "$integrity" = ok ] || fail "SQLite integrity check failed. Stop and verify the database from a backup."
+  read_database 'SELECT check_json, enabled FROM checks LIMIT 0; SELECT key,value FROM settings LIMIT 0;' >/dev/null ||
+    fail "unsupported or empty database. Check the service paths and previous installation."
+}
+
+install_protocol_packages() {
+  local pm=$1
+  shift
+  case "$pm" in
+    apt-get) DEBIAN_FRONTEND=noninteractive apt-get install --no-install-recommends -y "$@" ;;
+    dnf|yum) "$pm" install -y "$@" ;;
+    zypper) zypper --non-interactive install "$@" ;;
+    pacman) pacman -S --needed --noconfirm "$@" ;;
+    apk) apk add --no-cache "$@" ;;
+    *) return 1 ;;
+  esac
+}
+
+# Probe only the version subcommand. Never launch daemon defaults, configure
+# host networking, or enable an independent instance of a tunnel service.
+validate_protocol_dependency() {
+  local protocol=$1 output tool argument=--version expected
+  tool="$protocol"
+  case "$protocol" in
+    openvpn)
+      command -v openssl >/dev/null || return 1
+      expected='OpenVPN 2\.([6-9]|[1-9][0-9]+)\.'
+      ;;
+    fastd) expected='fastd v?(2[2-9]|[3-9][0-9]|[1-9][0-9][0-9]+)([^0-9]|$)' ;;
+    nebula)
+      command -v nebula-cert >/dev/null || return 1
+      argument=-version
+      expected='v?1\.(9|[1-9][0-9]+)\.'
+      ;;
+    tinc)
+      tool=tincd
+      expected='tincd?( version)? 1\.1(pre(1[89]|[2-9][0-9]|[1-9][0-9]{2,}))?([.+[:space:]-]|$)'
+      output="$(timeout 5 tinc --version 2>&1)" && [[ $output =~ $expected ]] || return 1
+      ;;
+    yggdrasil) argument=-version; expected='v?0\.5\.([5-9]|[1-9][0-9]+)([^0-9]|$)' ;;
+    *) return 1 ;;
+  esac
+  output="$(timeout 5 "$tool" "$argument" 2>&1)" || return 1
+  [[ $output =~ $expected ]]
+}
+
+prepare_protocols() {
+  local pm=$1 wanted=${IMONITOR_PROTOCOLS:-} active='' protocol
+  local packages=()
+  if [ "$EXISTING_INSTALL" -eq 1 ]; then
+    # Never copy check JSON (which can contain private keys) into shell state.
+    active="$(read_database "SELECT DISTINCT json_extract(check_json,'$.protocol')
+        FROM checks WHERE enabled=1 AND kind='tunnel'
+          AND COALESCE(json_extract(check_json,'$.auto_create_interface'),1)=1
+          AND json_extract(check_json,'$.protocol') IN ('openvpn','fastd','nebula','tinc','yggdrasil');")" ||
+      fail "unable to read enabled tunnel requirements. Check saved tunnel definitions."
+  fi
+  if [ -n "$wanted" ]; then
+    [[ $wanted =~ ^(openvpn|fastd|nebula|tinc|yggdrasil)(,(openvpn|fastd|nebula|tinc|yggdrasil))*$ ]] ||
+      fail "IMONITOR_PROTOCOLS accepts a comma-separated subset of openvpn,fastd,nebula,tinc,yggdrasil"
+  fi
+  [ -n "$wanted$active" ] || return 0
+  [ -c /dev/net/tun ] || fail "managed daemon tunnels require /dev/net/tun. Enable TUN in the host or guest first."
+  for protocol in "${PROTOCOLS[@]}"; do
+    if [[ ,$wanted, == *",$protocol,"* ]]; then
+      if ! validate_protocol_dependency "$protocol"; then
+        packages=("$protocol")
+        [ "$protocol" != openvpn ] || packages+=(openssl)
+        # Some distributions auto-start the host-wide Yggdrasil service.
+        # Leave it to the operator to install a daemon-only package safely.
+        [ "$protocol" != yggdrasil ] ||
+          fail "preinstall Yggdrasil 0.5.5+ in the 0.5 series without enabling its system service, then re-run"
+        [ "$protocol" != tinc ] ||
+          fail "preinstall patched tinc 1.1pre18 or later in 1.1 without replacing other services, then re-run"
+        install_protocol_packages "$pm" "${packages[@]}" ||
+          fail "no suitable package for $protocol. See docs/installer-upgrade.md for required versions."
+      fi
+    elif ! grep -Fxq "$protocol" <<< "$active"; then
+      continue
+    fi
+    validate_protocol_dependency "$protocol" ||
+      fail "missing or unsupported $protocol dependency. See docs/installer-upgrade.md for required versions."
+    log "verified $protocol dependencies"
+  done
 }
 
 write_systemd_unit() {
   if [ "${EXISTING_INSTALL}" -eq 1 ] && [ -n "${DETECTED_SERVICE_NAME}" ]; then
     systemctl daemon-reload
     systemctl restart "${DETECTED_SERVICE_NAME}"
-    SERVICE_STOPPED=0
     return 0
   fi
   cat > "${SYSTEMD_UNIT}" <<EOF
 [Unit]
-Description=iMonitor V2.1.0
+Description=iMonitor V${APP_VERSION}
 After=network-online.target
 Wants=network-online.target
+StartLimitIntervalSec=300
+StartLimitBurst=5
 
 [Service]
 Type=simple
 WorkingDirectory=${RUNTIME_DIR}
 ExecStart="${BIN_DIR}/imonitor" serve --db "${DB_PATH}" --data-dir "${RUNTIME_DIR}" --listen "${LISTEN_ADDR}"
-Restart=always
+Restart=on-failure
 RestartSec=5
+TimeoutStopSec=30
+KillMode=control-group
+UMask=0077
+TasksMax=512
+MemoryHigh=65%
+CPUWeight=80
+LimitNOFILE=16384
+LimitCORE=0
+LogRateLimitIntervalSec=30
+LogRateLimitBurst=300
 User=root
 Group=root
 PrivateTmp=true
@@ -598,16 +684,17 @@ EOF
 write_openrc_service() {
   if [ "${EXISTING_INSTALL}" -eq 1 ] && [ -n "${DETECTED_SERVICE_NAME}" ]; then
     rc-service "${DETECTED_SERVICE_NAME}" restart || rc-service "${DETECTED_SERVICE_NAME}" start
-    SERVICE_STOPPED=0
     return 0
   fi
   cat > "${OPENRC_SCRIPT}" <<'EOF'
 #!/sbin/openrc-run
-name="iMonitor V2.1.0"
+name="iMonitor"
 description="iMonitor monitoring and tunnel node"
 command="__BINARY_PATH__"
 command_args="serve --db \"__DB_PATH__\" --data-dir \"__RUNTIME_DIR__\" --listen __LISTEN_ADDR__"
 command_background="yes"
+umask 077
+rc_ulimit="-c 0 -n 16384"
 pidfile="/run/imonitor.pid"
 directory="__RUNTIME_DIR__"
 output_log="/var/log/imonitor.log"
@@ -630,14 +717,40 @@ generate_password() {
   printf '%s' "${password}"
 }
 
-panel_host() {
-  local host_ip=""
-  host_ip="$(hostname -I 2>/dev/null | awk '{print $1}')"
-  host_ip="$(trim "${host_ip}")"
-  if [ -z "${host_ip}" ]; then
-    host_ip="127.0.0.1"
+set_panel_url() {
+  local bind="$LISTEN_ADDR" saved host port
+  if [ "$EXISTING_INSTALL" -eq 1 ]; then
+    saved="$(read_database "SELECT value FROM settings WHERE key='bind_addr' LIMIT 1;")" ||
+      fail "cannot read the existing panel listener"
+    bind="${saved:-$bind}"
   fi
-  printf '%s' "${host_ip}"
+  [[ $bind =~ ^([0-9.]+|localhost|\[[0-9a-fA-F:.]+\]):[0-9]{1,5}$ ]] ||
+    fail "expected a literal IPv4:port or [IPv6]:port listener"
+  host="${bind%:*}"
+  port="${bind##*:}"
+  (( 10#$port > 0 && 10#$port <= 65535 )) || fail "panel port must be 1 through 65535"
+  case "$host" in
+    0.0.0.0|localhost) host=127.0.0.1 ;;
+    '[::]') host='[::1]' ;;
+  esac
+  PANEL_URL="http://$host:$port/admin/login"
+}
+
+verify_startup() {
+  local name="$DETECTED_SERVICE_NAME" attempt active
+  for ((attempt=0; attempt<12; attempt++)); do
+    active=0
+    case "$INSTALL_SERVICE_MANAGER" in
+      systemd) systemctl is-active --quiet "${name:-$SERVICE_NAME.service}" && active=1 ;;
+      openrc) rc-service "${name:-$SERVICE_NAME}" status >/dev/null 2>&1 && active=1 ;;
+    esac
+    if [ "$active" = 1 ] && curl -q -gfs --noproxy '*' --max-time 2 "$PANEL_URL" -o /dev/null; then
+      log "service active and local admin page reachable"
+      return 0
+    fi
+    sleep 1
+  done
+  fail "startup verification failed. Inspect the service logs and saved listener before retrying."
 }
 
 prompt_for_setup() {
@@ -665,7 +778,7 @@ prompt_for_setup() {
     if [ "${port_input}" -lt 1 ] || [ "${port_input}" -gt 65535 ]; then
       fail "panel port must be between 1 and 65535"
     fi
-    LISTEN_ADDR="0.0.0.0:${port_input}"
+    LISTEN_ADDR="${LISTEN_ADDR%:*}:${port_input}"
   fi
 
   read -r -p "Admin username [${ADMIN_USER}]: " username_input || true
@@ -690,9 +803,33 @@ prompt_for_setup() {
 verify_bundle() {
   local name="$1" scratch="$2" selected
   selected="${scratch}/selected-${name}.sha256"
-  awk -v name="${name}" '{ file=$2; sub(/^\*/, "", file); sub(/^\.\//, "", file); if (file == name) print }' "${scratch}/sha256sums.txt" > "${selected}"
+  awk -v name="${name}" '{ file=$2; sub(/^\*/, "", file); sub(/^\.\//, "", file);
+    if (file == name && NF == 2 && length($1) == 64 && $1 ~ /^[0-9a-fA-F]+$/) print $1 "  " name }' \
+    "${scratch}/sha256sums.txt" > "${selected}"
   [ "$(wc -l < "${selected}")" -eq 1 ] || fail "release checksum is missing or duplicated for ${name}"
   (cd "${scratch}" && sha256sum -c "${selected}")
+}
+
+extract_member() {
+  local archive=$1 member=$2 output=$3
+  # Stream just this member to a newly created file. Never extract arbitrary
+  # archive paths, permissions or symlinks into the staging directory.
+  [ "$(unzip -Z1 "$archive" | grep -Fxc "$member")" -eq 1 ] &&
+    unzip -p "$archive" "$member" > "$output" && [ -s "$output" ] ||
+    fail "missing, duplicate or invalid release file $member"
+}
+
+prepare_destinations() {
+  local binary=$1 protocol dest
+  DESTINATIONS=("$binary" "$BIN_DIR/imonitor-bpf" "$INSTALL_ROOT/bpf/xdp_ingress.o"
+                "$CLI_LAUNCHER" "$INSTALL_ROOT/install.sh")
+  for protocol in "${PROTOCOLS[@]}"; do
+    DESTINATIONS+=("$INSTALL_ROOT/tools/provision-$protocol.sh")
+  done
+  for dest in "${DESTINATIONS[@]}"; do
+    [ ! -d "$dest" ] || fail "unexpected directory at $dest"
+    [ ! -L "$dest" ] || fail "resolve symbolic link $dest before installing"
+  done
 }
 
 stop_existing_service() {
@@ -705,44 +842,75 @@ stop_existing_service() {
 }
 
 backup_existing_install() {
-  local binary="$1" backup_root="${RUNTIME_DIR}-backups" companion
+  local binary="$1" backup_root="${RUNTIME_DIR}-backups" companion dest index
   [ "${EXISTING_INSTALL}" -eq 1 ] || return 0
+  [ ! -L "$backup_root" ] || fail "refusing a symbolic-link backup directory"
   mkdir -p "${backup_root}"
   chmod 0700 "${backup_root}"
   BACKUP_DIR="$(mktemp -d "${backup_root}/pre-${APP_VERSION}-$(date -u +%Y%m%dT%H%M%SZ)-XXXXXX")"
   tar -C "${RUNTIME_DIR}" -cpf "${BACKUP_DIR}/runtime.tar" .
   cp -pL "${DB_PATH}" "${BACKUP_DIR}/database"
-  for companion in -wal -shm; do
+  for companion in -wal -shm -journal; do
     [ ! -f "${DB_PATH}${companion}" ] || cp -pL "${DB_PATH}${companion}" "${BACKUP_DIR}/database${companion}"
   done
-  [ ! -f "${binary}" ] || cp -pL "${binary}" "${BACKUP_DIR}/previous-binary"
-  [ -z "${DETECTED_SERVICE_FILE}" ] || cp -a "${DETECTED_SERVICE_FILE}" "${BACKUP_DIR}/service-file"
+  for index in "${!DESTINATIONS[@]}"; do
+    dest="${DESTINATIONS[$index]}"
+    printf '%s\t%s\n' "$index" "$dest" >> "$BACKUP_DIR/artifacts.tsv"
+    [ ! -f "$dest" ] || cp -p "$dest" "$BACKUP_DIR/artifact-$index"
+  done
+  [ ! -f "$binary" ] || ln "$BACKUP_DIR/artifact-0" "$BACKUP_DIR/previous-binary" ||
+    cp -p "$BACKUP_DIR/artifact-0" "$BACKUP_DIR/previous-binary"
+  [ -z "${DETECTED_SERVICE_FILE}" ] || cp -pL "${DETECTED_SERVICE_FILE}" "${BACKUP_DIR}/service-file"
   printf 'binary=%s\ndatabase=%s\nruntime=%s\nservice=%s\n' "${binary}" "${DB_PATH}" "${RUNTIME_DIR}" "${DETECTED_SERVICE_FILE}" > "${BACKUP_DIR}/paths.txt"
+  (cd "$BACKUP_DIR" && sha256sum ./* > "$INSTALL_TMP_DIR/backup-manifest")
+  mv "$INSTALL_TMP_DIR/backup-manifest" "$BACKUP_DIR/sha256sums.txt"
+  (cd "$BACKUP_DIR" && sha256sum -c sha256sums.txt >/dev/null) ||
+    fail "backup verification failed"
   log "saved pre-upgrade backup: ${BACKUP_DIR}"
 }
 
 atomic_install_binary() {
-  local source="$1" destination="$2" staged
+  local source="$1" destination="$2" mode="${3:-0755}" staged
   mkdir -p "$(dirname "${destination}")"
   staged="$(mktemp "$(dirname "${destination}")/.imonitor-upgrade-XXXXXX")"
-  if ! install -m 0755 "${source}" "${staged}" || ! mv -f "${staged}" "${destination}"; then
+  if ! install -m "$mode" "${source}" "${staged}" || ! mv -f "${staged}" "${destination}"; then
     rm -f "${staged}"
     fail "could not replace ${destination}"
   fi
 }
 
+restore_unstarted_upgrade() {
+  local dest index staged
+  (cd "$BACKUP_DIR" && sha256sum -c sha256sums.txt >/dev/null) || return 1
+  for index in "${!DESTINATIONS[@]}"; do
+    dest="${DESTINATIONS[$index]}"
+    if [ -f "$BACKUP_DIR/artifact-$index" ]; then
+      staged="$(mktemp "${dest}.restore-XXXXXX")" || return 1
+      cp -p "$BACKUP_DIR/artifact-$index" "$staged" && mv -f "$staged" "$dest" || return 1
+    else
+      rm -f "$dest" || return 1
+    fi
+  done
+  log "restored the previous executables before activation"
+}
+
 installer_cleanup() {
   local status=$?
   [ -z "${INSTALL_TMP_DIR:-}" ] || rm -rf "${INSTALL_TMP_DIR}"
-  if [ "${status}" -ne 0 ] && [ "${SERVICE_STOPPED}" -eq 1 ]; then
-    if [ "${BINARY_REPLACED}" -eq 0 ]; then
-      case "${INSTALL_SERVICE_MANAGER}" in
-        systemd) systemctl start "${DETECTED_SERVICE_NAME}" || true ;;
-        openrc) rc-service "${DETECTED_SERVICE_NAME}" start || true ;;
-      esac
-    else
-      log "upgrade did not finish; backup retained at ${BACKUP_DIR}. Restore that backup before running the previous version."
-    fi
+  [ "$status" -ne 0 ] && [ "$EXISTING_INSTALL" -eq 1 ] || return "$status"
+  if [ "$ACTIVATION_STARTED" -eq 1 ]; then
+    log "activation failed. The database may have migrated. Follow docs/installer-upgrade.md to restore $BACKUP_DIR before using an older version."
+    return "$status"
+  fi
+  if [ "$BINARY_REPLACED" -eq 1 ] && ! restore_unstarted_upgrade; then
+    log "automatic executable rollback failed. Restore $BACKUP_DIR manually before starting the service."
+    return "$status"
+  fi
+  if [ "$SERVICE_STOPPED" -eq 1 ] && [ "$WAS_ACTIVE" -eq 1 ]; then
+    case "$INSTALL_SERVICE_MANAGER" in
+      systemd) systemctl start "$DETECTED_SERVICE_NAME" || log "previous service requires manual restart" ;;
+      openrc) rc-service "$DETECTED_SERVICE_NAME" start || log "previous service requires manual restart" ;;
+    esac
   fi
   return "${status}"
 }
@@ -750,9 +918,10 @@ installer_cleanup() {
 main() {
   choose_download_endpoint
   need_root
+  acquire_install_lock
   print_banner
 
-  local arch service_manager package_manager bundle_name bundle_url sums_url tmp_dir bundle_path binary_path target_binary_path init_output fresh_install bpf_bundle_name bpf_bundle_url bpf_bundle_path have_bpf=0
+  local arch service_manager package_manager bundle_name bundle_url sums_url tmp_dir bundle_path binary_path target_binary_path fresh_install bpf_bundle_name bpf_bundle_url bpf_bundle_path have_bpf=0 protocol file
   arch="$(detect_arch)" || fail "unsupported architecture: $(uname -m)"
   if command -v ldd >/dev/null 2>&1 && ldd --version 2>&1 | grep -qi musl; then
     fail "This prebuilt bundle requires GNU libc. On Alpine/musl, build iMonitor from source with your native Rust toolchain."
@@ -778,23 +947,41 @@ main() {
 
   trap installer_cleanup EXIT
 
-  install_packages "${package_manager}"
+  if [ "$EXISTING_INSTALL" -eq 0 ]; then
+    install_packages "$package_manager"
+  fi
+  check_core_dependencies
+  validate_existing_database
+  set_panel_url
+  prepare_protocols "$package_manager"
+  umask 077
 
   log "downloading free iMonitor ${APP_VERSION} bundle"
-  curl -fsSL "${bundle_url}" -o "${bundle_path}"
-  curl -fsSL "${sums_url}" -o "${tmp_dir}/sha256sums.txt"
+  fetch_release "$bundle_url" "$bundle_path"
+  fetch_release "$sums_url" "$tmp_dir/sha256sums.txt"
+  if [ -n "${IMONITOR_MANIFEST_SHA256:-}" ]; then
+    [[ $IMONITOR_MANIFEST_SHA256 =~ ^[a-fA-F0-9]{64}$ ]] ||
+      fail "IMONITOR_MANIFEST_SHA256 must be a SHA-256 digest"
+    (cd "$tmp_dir" && printf '%s  sha256sums.txt\n' "$IMONITOR_MANIFEST_SHA256" | sha256sum -c -) ||
+      fail "release manifest differs from pinned digest"
+  fi
   verify_bundle "${bundle_name}" "${tmp_dir}"
 
-  unzip -oq "${bundle_path}" -d "${tmp_dir}/bundle"
+  mkdir -p "$tmp_dir/bundle" "$tmp_dir/bpf"
   binary_path="${tmp_dir}/bundle/imonitor"
-  [ -f "${binary_path}" ] || fail "downloaded bundle did not contain the imonitor binary"
+  extract_member "$bundle_path" imonitor "$binary_path"
   chmod 0755 "${binary_path}"
-  "${binary_path}" help | grep -F "iMonitor V${APP_VERSION}" >/dev/null || fail "downloaded binary does not match installer version ${APP_VERSION}"
+  timeout 10 "$binary_path" help | grep -Fx "iMonitor V$APP_VERSION" >/dev/null || fail "downloaded binary does not match installer version $APP_VERSION"
+  for protocol in "${PROTOCOLS[@]}"; do
+    file="provision-$protocol.sh"
+    extract_member "$bundle_path" "tools/$file" "$tmp_dir/bundle/$file"
+    bash -n "$tmp_dir/bundle/$file"
+  done
   log "downloading source ip engine bundle"
-  if curl -fsSL "${bpf_bundle_url}" -o "${bpf_bundle_path}"; then
+  if fetch_release "$bpf_bundle_url" "$bpf_bundle_path"; then
     verify_bundle "${bpf_bundle_name}" "${tmp_dir}"
-    unzip -oq "${bpf_bundle_path}" -d "${tmp_dir}/bpf"
-    [ -f "${tmp_dir}/bpf/imonitor-bpf" ] && [ -f "${tmp_dir}/bpf/xdp_ingress.o" ] || fail "source ip engine bundle is incomplete"
+    extract_member "$bpf_bundle_path" imonitor-bpf "$tmp_dir/bpf/imonitor-bpf"
+    extract_member "$bpf_bundle_path" xdp_ingress.o "$tmp_dir/bpf/xdp_ingress.o"
     have_bpf=1
   else
     log "warning: source ip engine bundle not available; existing source ip rules and helper files will be preserved"
@@ -805,6 +992,7 @@ main() {
     target_binary_path="${DETECTED_BINARY_PATH}"
   fi
 
+  prepare_destinations "$target_binary_path"
   stop_existing_service "${service_manager}"
   backup_existing_install "${target_binary_path}"
   mkdir -p "${BIN_DIR}" "${RUNTIME_DIR}"
@@ -813,32 +1001,42 @@ main() {
   BINARY_REPLACED=1
   write_cli_launcher "${target_binary_path}"
   cache_local_installer
+  for protocol in "${PROTOCOLS[@]}"; do
+    file="provision-$protocol.sh"
+    atomic_install_binary "$tmp_dir/bundle/$file" "$INSTALL_ROOT/tools/$file" 0700
+  done
 
   if [ "${have_bpf}" -eq 1 ]; then
-    atomic_install_binary "${tmp_dir}/bpf/imonitor-bpf" "${BIN_DIR}/imonitor-bpf"
-    chmod 0700 "${BIN_DIR}/imonitor-bpf"
-    mkdir -p "${INSTALL_ROOT}/bpf"
-    install -m 0600 "${tmp_dir}/bpf/xdp_ingress.o" "${INSTALL_ROOT}/bpf/xdp_ingress.o"
+    atomic_install_binary "$tmp_dir/bpf/imonitor-bpf" "$BIN_DIR/imonitor-bpf" 0700
+    atomic_install_binary "$tmp_dir/bpf/xdp_ingress.o" "$INSTALL_ROOT/bpf/xdp_ingress.o" 0600
     log "source ip engine installed"
   fi
 
-  if [ ! -f "${DB_PATH}" ]; then
+  if [ "$EXISTING_INSTALL" -eq 0 ]; then
+    [ ! -e "$DB_PATH" ] && [ ! -L "$DB_PATH" ] || fail "unexpected database appeared during installation. Check $DB_PATH."
     fresh_install=1
     if [ -z "${ADMIN_PASSWORD}" ]; then
       ADMIN_PASSWORD="$(generate_password)"
+      (set -o noclobber; printf '%s\n' "$ADMIN_PASSWORD" > "$INSTALL_ROOT/initial-password") ||
+        fail "could not save the one-time password. Check $INSTALL_ROOT/initial-password."
+      log "read $INSTALL_ROOT/initial-password as root, then change the password and remove that file"
     fi
+    [[ $ADMIN_PASSWORD != *$'\n'* && $ADMIN_PASSWORD != *$'\r'* ]] || fail "password must be a single line"
     log "initializing iMonitor runtime"
-    init_output="$("${target_binary_path}" init --db "${DB_PATH}" --data-dir "${RUNTIME_DIR}" --listen "${LISTEN_ADDR}" --username "${ADMIN_USER}" --password "${ADMIN_PASSWORD}")"
-    printf '%s\n' "${init_output}" > "${RUNTIME_DIR}/install-init.json"
-    chmod 0600 "${RUNTIME_DIR}/install-init.json"
+    printf '%s\n' "$ADMIN_PASSWORD" | "$target_binary_path" init --db "$DB_PATH" --data-dir "$RUNTIME_DIR" \
+      --listen "$LISTEN_ADDR" --username "$ADMIN_USER" --password-stdin >/dev/null
+    unset ADMIN_PASSWORD
   else
     log "existing runtime detected at ${RUNTIME_DIR}; preserving current database and admin credentials"
   fi
 
+  ACTIVATION_STARTED=1
   case "${service_manager}" in
     systemd) write_systemd_unit ;;
     openrc) write_openrc_service ;;
   esac
+  verify_startup
+  SERVICE_STOPPED=0
 
   if [ "${EXISTING_INSTALL}" -eq 1 ]; then
     log "update completed"
@@ -849,10 +1047,9 @@ main() {
   else
     log "installation completed"
   fi
-  log "panel address: http://$(panel_host):${LISTEN_ADDR##*:}/admin/login"
+  log "local panel address: $PANEL_URL"
   if [ "${fresh_install}" -eq 1 ]; then
     log "admin username: ${ADMIN_USER}"
-    log "admin password: ${ADMIN_PASSWORD}"
   fi
   log "for the local CLI management panel, run: imonitor"
   print_community_links

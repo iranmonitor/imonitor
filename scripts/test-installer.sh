@@ -5,10 +5,44 @@ INSTALLER="$(cd "$(dirname "$0")/.." && pwd)/install.sh"
 TEST_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/imonitor-installer-test-XXXXXX")"
 trap 'rm -rf "$TEST_ROOT"' EXIT
 mkdir -p "$TEST_ROOT/assets"
-# Real ZIP fixtures, extracted by the real unzip; their executables only log
-# calls and create a marker DB for fresh initialization.
-printf '%s' 'UEsDBBQAAAAIADWWSV1exF1HHQEAAJkBAAAIAAAAaW1vbml0b3JdUNtKw0AQfc9XjNtISWF7ezOhlVQjLdQqSSiISkiaiRkIm5DdaLH0392sFMSnObPnwpkdXE062U4yEhMUn5ClsrQkKuDY1dBQg0VKldW0JFQBw2v5JobA7BGD5VLP02YXxf52G4RJHERxstrs/PAludNPkXt7ZtYhldjrZi4/MyBhAZRYNQ5cEumxFqTqFvaX7P+Z62D7nOyDMNo87Vw+H8/GUx3leTqKtNXRE0CWVCiDvkqqEF7BHgD/UDCFdw/y2lDaUGiG2TMGC+A8z3pSlSggzxb23PuNAQ2w0r3N5kFBxp3XAg24VH8Ig2jN7/3YX/lR0Jc3X5Jn5vK/yhPrm1Ja0TfmzFVth2etNxpzyMgBPJKCm2m/o0wP1g9QSwECFAAUAAAACAA1lkldXsRdRx0BAACZAQAACAAAAAAAAAAAAAAAgAEAAAAAaW1vbml0b3JQSwUGAAAAAAEAAQA2AAAAQwEAAAAA' | base64 -d > "$TEST_ROOT/assets/imonitor-v2.1.0-linux-amd64.zip"
-printf '%s' 'UEsDBBQAAAAIADWWSV3ihkXDEwAAABEAAAAMAAAAaW1vbml0b3ItYnBmU1bUT8rM0y/O4EqtyCxRMOACAFBLAwQUAAAACAA1lkldkDXGXREAAAAPAAAADQAAAHhkcF9pbmdyZXNzLm9Ly6woKS1K1c1PykpNLuECAFBLAQIUABQAAAAIADWWSV3ihkXDEwAAABEAAAAMAAAAAAAAAAAAAACAAQAAAABpbW9uaXRvci1icGZQSwECFAAUAAAACAA1lkldkDXGXREAAAAPAAAADQAAAAAAAAAAAAAAgAE9AAAAeGRwX2luZ3Jlc3Mub1BLBQYAAAAAAgACAHUAAAB5AAAAAAA=' | base64 -d > "$TEST_ROOT/assets/imonitor-bpf-v2.1.0-amd64.zip"
+# ZIP fixtures use a local executable stub. No release assets are downloaded.
+source "$INSTALLER"
+"${PYTHON:-python3}" - "$TEST_ROOT/assets" "$APP_VERSION" "${PROTOCOLS[@]}" <<'PY'
+from pathlib import Path
+import sys
+import zipfile
+
+assets, version, *protocols = sys.argv[1:]
+binary = r"""#!/usr/bin/env bash
+set -euo pipefail
+printf '%s\n' "$*" >> "${INSTALLER_TEST_BINARY_CALLS:?}"
+case "${1:-}" in
+  help) printf 'iMonitor V%s\n' "${INSTALLER_TEST_HELP_VERSION:-@VERSION@}" ;;
+  init)
+    shift
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --db) db=$2; shift 2 ;;
+        --password-stdin) IFS= read -r password; shift ;;
+        --password) exit 92 ;;
+        *) shift ;;
+      esac
+    done
+    [ -n "${password:?}" ]
+    printf 'FRESH-DATABASE\n' > "${db:?}"
+    printf '{"password":"%s"}\n' "$password"
+    ;;
+  *) exit 90 ;;
+esac
+"""
+with zipfile.ZipFile(Path(assets) / f"imonitor-v{version}-linux-amd64.zip", "w") as z:
+    z.writestr("imonitor", binary.replace("@VERSION@", version))
+    for protocol in protocols:
+        z.writestr(f"tools/provision-{protocol}.sh", "#!/bin/bash\nexit 0\n")
+with zipfile.ZipFile(Path(assets) / f"imonitor-bpf-v{version}-amd64.zip", "w") as z:
+    z.writestr("imonitor-bpf", "#!/bin/bash\nexit 0\n")
+    z.writestr("xdp_ingress.o", "fixture-object\n")
+PY
 (cd "$TEST_ROOT/assets" && sha256sum ./*.zip > sha256sums.txt)
 
 assert() { "$@" || { printf 'FAIL: %s\n' "$*" >&2; exit 1; }; }
@@ -37,16 +71,31 @@ run_case() (
   : > "$SERVICE_LOG"; : > "$DOWNLOAD_LOG"; : > "$INSTALLER_TEST_BINARY_CALLS"
   ACTIVE_SERVICE='' CORRUPT='' FIXTURE_MANAGER=systemd
   IMONITOR_DOWNLOAD_ENDPOINT=github
+  IMONITOR_PROTOCOLS=
+  IMONITOR_MANIFEST_SHA256=
+  unset INSTALLER_TEST_HELP_VERSION
   need_root() { :; }
+  acquire_install_lock() { :; }
+  sleep() { :; }
+  check_core_dependencies() { :; }
+  read_database() {
+    case "$1" in
+      PRAGMA*) if [ "$mode" = bad-db ]; then printf 'corrupt'; else printf ok; fi ;;
+      'SELECT value'*) printf '127.0.0.1:7443' ;;
+      'SELECT DISTINCT'*) if [ "$mode" = missing-daemon ]; then printf tinc; fi ;;
+    esac
+  }
+  validate_protocol_dependency() { return 1; }
+  install_protocol_packages() { return 1; }
   print_banner() { :; }
   prompt_for_setup() { :; }
   detect_arch() { printf amd64; }
   detect_package_manager() { printf fixture; }
   detect_service_manager() { printf '%s' "$FIXTURE_MANAGER"; }
   install_packages() { :; }
-  panel_host() { printf 127.0.0.1; }
   systemctl() {
     printf '%s\n' "$*" >> "$SERVICE_LOG"
+    if [ "${1:-}" = enable ]; then ACTIVE_SERVICE=${*: -1}; fi
     if [ "${1:-}" = is-active ]; then [ "${*: -1}" = "$ACTIVE_SERVICE" ]; else return 0; fi
   }
   rc-service() {
@@ -59,9 +108,13 @@ run_case() (
     while [ $# -gt 0 ]; do
       arg=$1; shift
       if [ "$arg" = -o ]; then output=$1; shift
-      elif [[ $arg == https://* ]]; then url=$arg; fi
+      elif [[ $arg == https://* || $arg == http://* ]]; then url=$arg; fi
     done
     printf '%s\n' "$url" >> "$DOWNLOAD_LOG"
+    if [[ $url == http://127.0.0.1:*/admin/login ]]; then
+      [ "$mode" != bad-startup ] || return 7
+      return 0
+    fi
     filename=${url##*/}
     [ -f "$TEST_ROOT/assets/$filename" ] || return 22
     cp "$TEST_ROOT/assets/$filename" "$output"
@@ -69,12 +122,13 @@ run_case() (
   }
   old_binary="$BIN_DIR/imonitor" old_db="$DB_PATH" old_runtime="$RUNTIME_DIR" old_service="$SYSTEMD_UNIT"
   case "$mode" in
-    fresh)
+    fresh|generated)
       # No host fallback discovery is needed for an absent disposable fixture.
       detect_existing_install() { return 1; }
-      ADMIN_PASSWORD=FRESH-ONLY-TEST-PASSWORD
+      ADMIN_PASSWORD=''
+      if [ "$mode" = fresh ]; then ADMIN_PASSWORD=FRESH-ONLY-TEST-PASSWORD; fi
       ;;
-    packaged|corrupt-main|corrupt-helper|wrong-version)
+    packaged|previous-stable|corrupt-main|corrupt-helper|wrong-version|bad-db|bad-pin|bad-startup|missing-daemon|rollback)
       ACTIVE_SERVICE=imonitor.service
       ;;
     node|custom-db|active-node)
@@ -98,9 +152,12 @@ run_case() (
       FIXTURE_MANAGER=openrc
       ;;
   esac
-  if [ "$mode" != fresh ]; then
+  if [ "$mode" != fresh ] && [ "$mode" != generated ]; then
     mkdir -p "$(dirname "$old_binary")" "$old_runtime/branding" "$(dirname "$old_db")"
     printf '#!/bin/sh\nprintf "iMonitor V1.2.2\\n"\n' > "$old_binary"
+    if [ "$mode" = previous-stable ]; then
+      printf '#!/bin/sh\nprintf "iMonitor V2.1.0\\n"\n' > "$old_binary"
+    fi
     chmod 0755 "$old_binary"
     printf 'PAID-DB admin-password-hash checks listen=127.0.0.1:7443\n' > "$old_db"
     printf 'WAL-sentinel\n' > "$old_db-wal"
@@ -131,9 +188,16 @@ EOF
     cp "$old_binary" "$CASE_ROOT/original-binary"
   fi
   case "$mode" in
-    corrupt-main) CORRUPT=imonitor-v2.1.0-linux-amd64.zip ;;
-    corrupt-helper) CORRUPT=imonitor-bpf-v2.1.0-amd64.zip ;;
+    corrupt-main) CORRUPT=imonitor-v2.2.0-linux-amd64.zip ;;
+    corrupt-helper) CORRUPT=imonitor-bpf-v2.2.0-amd64.zip ;;
     wrong-version) export INSTALLER_TEST_HELP_VERSION=1.2.2 ;;
+    bad-pin) printf -v IMONITOR_MANIFEST_SHA256 '%064d' 0 ;;
+    rollback)
+      printf 'original launcher\n' > "$CASE_ROOT/launcher"
+      mkdir -p "$(dirname "$CLI_LAUNCHER")"
+      cp "$CASE_ROOT/launcher" "$CLI_LAUNCHER"
+      cache_local_installer() { fail "injected write failure"; }
+      ;;
   esac
   # Do not put main in an if/! condition: that would disable its errexit checks.
   local status=0
@@ -143,17 +207,49 @@ EOF
   set -e
   if [ "$expected" = failure ]; then
     assert test "$status" -ne 0
-    assert cmp "$old_binary" "$CASE_ROOT/original-binary"
+    if [ "$mode" != bad-startup ]; then
+      assert cmp "$old_binary" "$CASE_ROOT/original-binary"
+    fi
     assert cmp "$old_db" "$CASE_ROOT/original-database"
-    assert test "$(grep -Ec '^(stop |restart |openrc .* (stop|restart))' "$SERVICE_LOG" || true)" -eq 0
+    case "$mode" in
+      rollback)
+        assert cmp "$CLI_LAUNCHER" "$CASE_ROOT/launcher"
+        assert grep -q '^start imonitor.service$' "$SERVICE_LOG"
+        assert grep -q 'restored the previous executables' "$CASE_ROOT/installer.log"
+        ;;
+      bad-startup)
+        assert grep -q 'database may have migrated' "$CASE_ROOT/installer.log"
+        assert grep -q '^restart imonitor.service$' "$SERVICE_LOG"
+        assert test -n "$(find "$old_runtime-backups" -name previous-binary -print -quit)"
+        ;;
+      *)
+        assert test "$(grep -Ec '^(stop |restart |openrc .* (stop|restart))' "$SERVICE_LOG" || true)" -eq 0
+        ;;
+    esac
   else
     if [ "$status" -ne 0 ]; then cat "$CASE_ROOT/installer.log" >&2; exit "$status"; fi
-    assert grep -Fq 'https://github.com/iranmonitor/imonitor/releases/download/v2.1.0/imonitor-v2.1.0-linux-amd64.zip' "$DOWNLOAD_LOG"
-    if [ "$mode" = fresh ]; then
+    assert grep -Fq 'https://github.com/iranmonitor/imonitor/releases/download/v2.2.0/imonitor-v2.2.0-linux-amd64.zip' "$DOWNLOAD_LOG"
+    if [ "$mode" = fresh ] || [ "$mode" = generated ]; then
       assert grep -q '^init ' "$INSTALLER_TEST_BINARY_CALLS"
       assert grep -Fq 'FRESH-DATABASE' "$DB_PATH"
       assert grep -Fq -- "--db \"$DB_PATH\" --data-dir \"$RUNTIME_DIR\"" "$SYSTEMD_UNIT"
       assert grep -q '^enable --now imonitor.service$' "$SERVICE_LOG"
+      assert grep -q '127.0.0.1:6060/admin/login' "$DOWNLOAD_LOG"
+      assert grep -q 'UMask=0077' "$SYSTEMD_UNIT"
+      assert grep -q -- '--password-stdin' "$INSTALLER_TEST_BINARY_CALLS"
+      assert test ! -f "$RUNTIME_DIR/install-init.json"
+      secret=$ADMIN_PASSWORD
+      if [ "$mode" = generated ]; then
+        secret=$(cat "$INSTALL_ROOT/initial-password")
+        assert test "${#secret}" -eq 16
+      fi
+      if grep -Fq "$secret" "$INSTALLER_TEST_BINARY_CALLS" "$CASE_ROOT/installer.log"; then
+        printf 'FAIL password disclosure\n' >&2
+        exit 1
+      fi
+      for protocol in "${PROTOCOLS[@]}"; do
+        assert test -f "$INSTALL_ROOT/tools/provision-$protocol.sh"
+      done
     else
       assert cmp "$old_service" "$CASE_ROOT/original-service"
       assert cmp "$old_db" "$CASE_ROOT/original-database"
@@ -172,6 +268,8 @@ EOF
       assert cmp "${backup%/*}/database-wal" "$old_db-wal"
       assert cmp "${backup%/*}/database-shm" "$old_db-shm"
       assert tar -tf "${backup%/*}/runtime.tar" ./monitor_state.json >/dev/null
+      (cd "${backup%/*}" && sha256sum -c sha256sums.txt >/dev/null)
+      assert grep -q '127.0.0.1:7443/admin/login' "$DOWNLOAD_LOG"
       if [ "$mode" = active-node ]; then assert test "$(grep -c '^stop imonitor.service$' "$SERVICE_LOG" || true)" -eq 0; fi
     fi
   fi
@@ -179,6 +277,8 @@ EOF
 )
 
 run_case fresh-install fresh success
+run_case generated-password generated success
+run_case previous-stable-2.1.0 previous-stable success
 run_case paid-1.2.2-packaged packaged success
 run_case original-node-service node success
 run_case custom-db-and-quoted-paths custom-db success
@@ -187,6 +287,11 @@ run_case active-node-over-inactive-unit active-node success
 run_case reject-corrupt-main corrupt-main failure
 run_case reject-corrupt-helper corrupt-helper failure
 run_case reject-wrong-version wrong-version failure
+run_case reject-corrupt-database bad-db failure
+run_case reject-incorrect-manifest-pin bad-pin failure
+run_case reject-missing-daemon missing-daemon failure
+run_case restore-before-activation rollback failure
+run_case preserve-after-activation-failure bad-startup failure
 
 (
   source "$INSTALLER"
@@ -196,6 +301,29 @@ run_case reject-wrong-version wrong-version failure
   assert test "$DOWNLOAD_BASE_URL" = https://irnmo.ir/download/imonitor
   IMONITOR_GITHUB_REPOSITORY=example/fork
   set_download_endpoint github
-  assert test "$DOWNLOAD_BASE_URL" = https://github.com/example/fork/releases/download/v2.1.0
+  assert test "$DOWNLOAD_BASE_URL" = https://github.com/example/fork/releases/download/v2.2.0
 )
-printf 'PASS official-mirrors-and-configurable-repository\nInstaller fixtures: 10 passed\n'
+printf 'PASS official-mirrors-and-configurable-repository\n'
+(
+  source "$INSTALLER"
+  openssl() { :; }
+  nebula-cert() { :; }
+  timeout() { printf '%s\n' "$fixture"; }
+  while IFS='|' read -r protocol supported unsupported; do
+    fixture=$supported
+    assert validate_protocol_dependency "$protocol"
+    fixture=$unsupported
+    if validate_protocol_dependency "$protocol"; then
+      printf 'FAIL accepted unsupported %s\n' "$unsupported" >&2
+      exit 1
+    fi
+    printf 'PASS %s-version-gate\n' "$protocol"
+  done <<'VERSIONS'
+openvpn|OpenVPN 2.6.13 Linux|OpenVPN 2.5.10
+fastd|fastd v22|fastd v21
+nebula|Version: 1.10.2|Version: 1.8.2
+tinc|tinc version 1.1pre18 (built recently)|tinc version 1.0.36
+yggdrasil|Build version: 0.5.5|Build version: 0.5.4
+VERSIONS
+)
+printf 'Installer fixtures: 22 passed\n'
