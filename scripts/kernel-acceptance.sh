@@ -231,7 +231,7 @@ check_mode() {
         runtime "$NS_B" b 1 > "$RESULT_DIR/$MODE-monitor-b.log" 2>&1 || return 1
     fi
     if [[ $TUNNEL_PROTOCOL == esp ]]; then
-        ip -n "$NS_A" xfrm state > "$RESULT_DIR/$MODE-xfrm-state.log" || return 1
+        ip -n "$NS_A" xfrm state list nokeys > "$RESULT_DIR/$MODE-xfrm-state.log" || return 1
         ip -n "$NS_A" xfrm policy > "$RESULT_DIR/$MODE-xfrm-policy.log" || return 1
     elif [[ $TUNNEL_PROTOCOL == wireguard ]]; then
         ip netns exec "$NS_A" wg show imtest0 latest-handshakes > "$RESULT_DIR/$MODE-wg-handshakes.log" || return 1

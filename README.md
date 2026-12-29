@@ -10,6 +10,10 @@ Explore our projects and services at <a href="https://iranmonitor.net">iranmonit
 
 # iMonitor 2.1.0
 
+**Unreleased ESP reliability update**
+
+The [ESP watchdog](docs/esp-watchdog.md) checks host prerequisites and repairs missing components of managed tunnels. It preserves matching security associations, limits retries and supports read-only monitoring. See the guide for the Persian and English controls, Linux tests and rollback steps.
+
 **Monitor your services, connect Linux servers, and diagnose the network from one web panel.**
 
 iMonitor combines uptime checks, a public status page, tunnel creation, native tunnel speed tests, alerts, backups, and Linux network controls. Monitoring and Tunnels have separate workspaces, with a three-step tunnel wizard and a replayable first-login tutorial. The interface supports English and Persian, including RTL layouts, frosted glass, subtle grain, bundled IBM Plex Sans/Vazirmatn fonts, and an SVG eye logo.
