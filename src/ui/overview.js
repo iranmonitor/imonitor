@@ -140,7 +140,7 @@
     card(t('Top tunnels', 'پرمصرف‌ترین تونل‌ها'), '<div id="ov-rank">' + load + '</div>') + '</div>' +
     card(t('Servers', 'سرورها'), conditions + '<div id="ov-servers">' + load + '</div>', action('add', icon('plus') + t('Register server', 'ثبت سرور')), 'servers') +
     '<div class="ov-grid ov-pair">' +
-    card(t('Active alerts', 'هشدارهای فعال'), '<div id="ov-alerts" class="ov-feed">' + load + '</div>',
+    card(t('Active alerts', 'هشدارهای فعال'), '<div id="ov-alert-feed" class="ov-feed">' + load + '</div>',
       link('notifications', t('Notification settings', 'تنظیم هشدارها')), 'alerts') +
     card(t('Recent incidents', 'رخدادهای اخیر'), '<div id="ov-incidents" class="ov-feed">' + load + '</div>', '<small id="ov-period"></small>') +
     '</div><dialog class="ov-dialog" aria-labelledby="ov-title"></dialog>';
@@ -184,7 +184,7 @@
     drawResources();
     drawServers();
     drawTopology();
-    replace($('#ov-alerts'), alerts.length ? alerts.map(a => {
+    replace($('#ov-alert-feed'), alerts.length ? alerts.map(a => {
       const labels = (a.affected || []).map(id => checks.find(c => c.id === id)?.label || id);
       const affected = labels.length > 1 ? '<small>' + esc(labels.join(' · ')) + '</small>' : '';
       return '<div class="ov-notice">' + badge(a.status) + '<div><b>' + esc(a.label) + '</b>' +
