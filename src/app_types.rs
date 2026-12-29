@@ -32,6 +32,7 @@ impl UiLanguage {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AdminSection {
+    Api,
     Overview,
     ServerHealth,
     Monitors,
@@ -52,6 +53,7 @@ impl AdminSection {
     pub fn path(self) -> &'static str {
         match self {
             Self::Overview => "/admin/",
+            Self::Api => "/admin/api",
             Self::ServerHealth => "/admin/server-health",
             Self::Monitors => "/admin/monitors",
             Self::Tunnels => "/admin/tunnels",
@@ -115,7 +117,7 @@ impl Default for AppSettings {
     fn default() -> Self {
         Self {
             app_name: "iMonitor".to_string(),
-            bind_addr: "0.0.0.0:6060".to_string(),
+            bind_addr: "127.0.0.1:6060".to_string(),
             agent_id: "iranmonitor-node".to_string(),
             interval_secs: 60,
             default_language: UiLanguage::Fa,
@@ -123,9 +125,9 @@ impl Default for AppSettings {
             public_subtitle: "نمای زنده از وضعیت سرویس‌ها و سلامت شبکه".to_string(),
             public_share_enabled: true,
             public_history_points: 48,
-            primary_color: "#22c55e".to_string(),
-            secondary_color: "#16a34a".to_string(),
-            background_color: "#06110a".to_string(),
+            primary_color: "#4ce2c1".to_string(),
+            secondary_color: "#65c5ff".to_string(),
+            background_color: "#0b1726".to_string(),
             dark_mode_default: true,
             logo_url: String::new(),
             favicon_url: String::new(),
@@ -615,6 +617,7 @@ pub struct AdminTunnelDiagnosticsPayload {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AdminTunnelPingProgress {
     pub phase: String,
+    pub jitter_ms: Option<f64>,
     pub avg_latency_ms: Option<f64>,
     pub min_latency_ms: Option<f64>,
     pub max_latency_ms: Option<f64>,
@@ -626,8 +629,20 @@ pub struct AdminTunnelPingProgress {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SpeedPoint {
+    pub seconds: f64,
+    pub current_mbps: f64,
+    pub bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AdminTunnelIperfProgress {
     pub phase: String,
+    pub min_mbps: Option<f64>,
+    pub seconds: Option<f64>,
+    pub jitter_ms: Option<f64>,
+    pub packet_loss_percent: Option<f64>,
+    pub samples: Vec<SpeedPoint>,
     pub current_mbps: Option<f64>,
     pub avg_mbps: Option<f64>,
     pub peak_mbps: Option<f64>,
@@ -642,6 +657,22 @@ pub struct AdminTunnelIperfProgress {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AdminTunnelDiagnosticsLivePayload {
     pub job_id: String,
+    #[serde(skip)]
+    pub cancel: std::sync::Arc<crate::speedtest::Cancellation>,
+    pub path: String,
+    pub path_verified: bool,
+    pub protocol: String,
+    pub profile: String,
+    pub direction: String,
+    pub duration: u64,
+    pub streams: usize,
+    pub bandwidth_mbps: u32,
+    pub transport: String,
+    pub local_cpu_percent: Option<f64>,
+    pub local_ram_percent: Option<f64>,
+    pub peer_cpu_percent: Option<f64>,
+    pub peer_ram_percent: Option<f64>,
+    pub history_error: Option<String>,
     pub check_id: String,
     pub label: String,
     pub interface: Option<String>,

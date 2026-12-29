@@ -1,4 +1,4 @@
-//! Authenticated, bounded TCP throughput measurement between tunnel peers.
+//! Authenticated, bounded TCP and UDP throughput measurement between configured peers.
 //! Results count received bytes across the tunnel, not internet access speed.
 use ring::{hmac, rand::{SecureRandom, SystemRandom}};
 use socket2::{Domain, Protocol, Socket, Type};
@@ -8,6 +8,8 @@ use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::{atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering}, Arc, Mutex, OnceLock, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
+mod session;
+pub use session::{measure_path, Cancellation, Plan, Resources};
 
 pub const DEFAULT_PORT: u16 = 5201;
 const MAX_DURATION_MS: u32 = 15_000;
@@ -30,6 +32,7 @@ struct ServerHandle {
 }
 static SERVERS: OnceLock<Mutex<BTreeMap<SocketAddr, ServerHandle>>> = OnceLock::new();
 static CLIENT_TESTS: AtomicUsize = AtomicUsize::new(0);
+static SERVER_STREAMS: AtomicUsize = AtomicUsize::new(0);
 
 struct ClientSlot;
 impl Drop for ClientSlot {
@@ -125,6 +128,7 @@ pub fn run_server_cli(arguments: Vec<String>) -> Result<(), String> {
     let mut bind = None;
     let mut token = None;
     let mut peer = None;
+    let mut lifetime = None;
     let mut index = 0;
     while index < arguments.len() {
         let key = &arguments[index];
@@ -132,23 +136,46 @@ pub fn run_server_cli(arguments: Vec<String>) -> Result<(), String> {
         let value = arguments.get(index).ok_or_else(|| format!("Missing value for {key}"))?;
         match key.as_str() {
             "--bind" => bind = Some(value.parse::<SocketAddr>().map_err(|_| "Invalid --bind tunnel IP:port.".to_string())?),
-            "--token" => token = Some(value.clone()),
+            "--token" if token.is_none() => token = Some(value.clone()),
+            "--token-file" if token.is_none() => {
+                let file = std::fs::File::open(value).map_err(|_| "Cannot open speed-test token file.")?;
+                let meta = file.metadata().map_err(|_| "Cannot inspect speed-test token file.")?;
+                if !meta.is_file() || meta.len() > 130 { return Err("Expected a small regular token file.".into()); }
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    if meta.permissions().mode() & 0o077 != 0 { return Err("Speed-test token file must be owner-only (0600).".into()); }
+                }
+                let mut text = String::new();
+                file.take(131).read_to_string(&mut text).map_err(|_| "Cannot read speed-test token.")?;
+                token = Some(text.trim_end_matches(['\r','\n']).to_owned());
+            }
+            "--lifetime" => lifetime = Some(value.parse::<u64>().ok().filter(|v| (1..=300).contains(v)).ok_or("Choose --lifetime 1–300 seconds.")?),
             "--peer" => peer = Some(value.parse::<IpAddr>().map_err(|_| "Invalid --peer tunnel IP.".to_string())?),
             _ => return Err(format!("Unknown speedtest-server argument: {key}")),
         }
         index += 1;
     }
     let config = ServerConfig {
-        bind: bind.ok_or_else(|| "Use speedtest-server --bind TUNNEL_IP:5201 --token SHARED_TOKEN [--peer PEER_TUNNEL_IP].".to_string())?,
-        token: token.ok_or_else(|| "speedtest-server requires --token.".to_string())?,
+        bind: bind.ok_or_else(|| "Use speedtest-server --bind TUNNEL_IP:5201 --peer PEER_IP --token-file PATH [--lifetime SECONDS].".to_string())?,
+        token: token.ok_or_else(|| "speedtest-server requires --token-file.".to_string())?,
         allowed_peer: peer,
     };
     validate_bind(config.bind)?;
     validate_token(&config.token)?;
+    if lifetime.is_some() && peer.is_none() { return Err("Temporary tests require --peer IP.".into()); }
     let listener = TcpListener::bind(config.bind).map_err(|error| format!("Cannot bind native speed-test endpoint: {error}"))?;
     listener.set_nonblocking(true).map_err(|error| error.to_string())?;
     eprintln!("Native tunnel speed-test endpoint listening on {}", config.bind);
-    serve(listener, Arc::new(RwLock::new(config)), Arc::new(AtomicBool::new(false)));
+    let stop = Arc::new(AtomicBool::new(false));
+    if let Some(seconds) = lifetime {
+        let stop = stop.clone();
+        thread::Builder::new().spawn(move || {
+            thread::sleep(Duration::from_secs(seconds));
+            stop.store(true, Ordering::Release);
+        }).map_err(|_| "Could not schedule listener shutdown.")?;
+    }
+    serve(listener, Arc::new(RwLock::new(config)), stop);
     Ok(())
 }
 
@@ -160,18 +187,30 @@ fn serve(listener: TcpListener, config: Arc<RwLock<ServerConfig>>, stop: Arc<Ato
                 let current = match config.read() { Ok(current) => current.clone(), Err(_) => continue };
                 if current.allowed_peer.is_some_and(|allowed| allowed != peer.ip()) { continue; }
                 if !acquire_slot(&active, MAX_STREAMS) { continue; }
-                let active = Arc::clone(&active);
-                thread::spawn(move || {
+                if !acquire_slot(&SERVER_STREAMS, 16) {
+                    active.fetch_sub(1, Ordering::AcqRel);
+                    continue;
+                }
+                let slot = ServerSlot(Arc::clone(&active));
+                let _ = thread::Builder::new().spawn(move || {
+                    let _slot = slot;
                     let result = serve_stream(stream, &current.token);
                     #[cfg(test)]
                     if let Err(error) = &result { eprintln!("Native speed-test fixture peer {peer}: {error}"); }
                     let _ = result;
-                    active.fetch_sub(1, Ordering::AcqRel);
                 });
             }
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => thread::sleep(Duration::from_millis(50)),
             Err(_) => break,
         }
+    }
+}
+
+struct ServerSlot(Arc<AtomicUsize>);
+impl Drop for ServerSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+        SERVER_STREAMS.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -199,6 +238,9 @@ fn serve_stream(mut stream: TcpStream, token: &str) -> Result<(), String> {
     let handshake_deadline = Instant::now() + Duration::from_secs(3);
     let mut preface = [0_u8; PREFACE.len()];
     read_before(&mut stream, &mut preface, handshake_deadline)?;
+    if &preface == session::PREFACE_V2 {
+        return session::serve(stream, token, handshake_deadline);
+    }
     if preface != PREFACE { return Err("Unsupported speed-test protocol.".to_string()); }
     let mut challenge = [0_u8; 32];
     SystemRandom::new().fill(&mut challenge).map_err(|_| "Cannot generate speed-test challenge.".to_string())?;
@@ -402,6 +444,76 @@ mod tests {
             Duration::from_millis(150), 1, |_| {}).unwrap();
         assert!(result.bytes > 0 && result.seconds >= 0.1 && result.mbps > 0.0);
         server.join().unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    fn loopback_plan(udp: bool) -> Plan {
+        Plan {
+            device: "lo".into(), streams: 1, bandwidth_mbps: 4,
+            duration: Duration::from_millis(750), udp, cancel: Arc::default(),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn authenticated_v2_counts_delivered_tcp_udp_and_limits_sender() {
+        let _lock = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        for udp in [false, true] {
+            for direction in [Direction::Upload, Direction::Download] {
+                let (peer, server) = local_peer();
+                let mut samples = 0;
+                let result = measure_path(peer, peer.ip(), TOKEN, direction, &loopback_plan(udp), |_| samples += 1).unwrap();
+                server.join().unwrap();
+                assert!(samples > 0);
+                assert!(result.bytes > 0 && result.bytes <= 380_000, "{result:?}");
+                assert!(result.seconds >= 0.74 && result.mbps <= 4.1, "{result:?}");
+                assert_eq!(result.loss.is_some(), udp);
+                assert_eq!(result.jitter.is_some(), udp);
+                assert!((result.mbps * 1e6 * result.seconds / 8.0 - result.bytes as f64).abs() < 0.01);
+                println!("ACCURACY udp={udp} direction={} bytes={} seconds={:.4} Mbps={:.4} loss={:?}", direction.code(), result.bytes, result.seconds, result.mbps, result.loss);
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn v2_rejects_wrong_token_and_cancels_active_stream() {
+        let _lock = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let plan = loopback_plan(false);
+        let (peer, server) = local_peer();
+        let err = measure_path(peer, peer.ip(), "11111111111111111111111111111111", Direction::Upload, &plan, |_| {}).unwrap_err();
+        assert!(err.contains("authenticate"));
+        server.join().unwrap();
+        let (peer, server) = local_peer();
+        let plan = Plan { duration: Duration::from_secs(10), ..plan };
+        let start = Instant::now();
+        let result = measure_path(peer, peer.ip(), TOKEN, Direction::Download, &plan, |_| plan.cancel.cancel());
+        server.join().unwrap();
+        assert!(result.is_err() && plan.cancel.cancelled() && start.elapsed() < Duration::from_secs(5));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "run explicitly in a disposable Linux guest with --nocapture"]
+    fn speed_session_benchmark() {
+        let _lock = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let plan = Plan { duration: Duration::from_secs(2), bandwidth_mbps: 0, ..loopback_plan(false) };
+        for pass in 1..=3 {
+            for direction in [Direction::Upload, Direction::Download] {
+                for version in if pass % 2 == 0 { [2,1] } else { [1,2] } {
+                    let (peer, server) = local_peer();
+                    let (bytes, seconds, mbps) = if version == 1 {
+                        let stats = measure(peer, peer.ip(), TOKEN, direction, plan.duration, 1, |_| {}).unwrap();
+                        (stats.bytes, stats.seconds, stats.mbps)
+                    } else {
+                        let stats = measure_path(peer, peer.ip(), TOKEN, direction, &plan, |_| {}).unwrap();
+                        (stats.bytes, stats.seconds, stats.mbps)
+                    };
+                    server.join().unwrap();
+                    println!("BENCH pass={pass} version={version} direction={} bytes={bytes} seconds={seconds:.5} Mbps={mbps:.4}",direction.code());
+                }
+            }
+        }
     }
 
     #[test]
