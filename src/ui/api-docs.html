@@ -25,8 +25,8 @@
   <div id="api-guide" class="card section-card" dir="ltr" lang="en" hidden>
     <h2>Connect to your node</h2>
     <p>Requests in the reference use this signed-in admin session. For automation, create a short-lived token under <button class="api-link" type="button" data-go="keys">Access tokens</button>. Select just the permissions required by your integration. Set <code>IMONITOR_URL</code> to the HTTPS origin without a trailing slash and load <code>IMONITOR_TOKEN</code> from a secret manager. Keep tokens out of URLs, logs and browser storage.</p>
-    <pre>curl --fail-with-body "$IMONITOR_URL/api/v1/auth/me" \
-  -H "Authorization: Bearer $IMONITOR_TOKEN"</pre>
+    <pre>printf 'Authorization: Bearer %s\n' "$IMONITOR_TOKEN" |
+  curl --fail-with-body -H @- "$IMONITOR_URL/api/v1/auth/me"</pre>
     <p>For administrator automation, <code>POST /auth/login</code> returns a one-hour bearer. Revoke it with <code>POST /auth/logout</code>. A delegated token cannot issue more tokens. Cookie-authenticated writes require <code>X-iMonitor-Request: 1</code>.</p>
     <h3>Read a page of checks</h3>
     <p>Use <code>GET /monitors?limit=25&amp;offset=0&amp;order=asc&amp;sort=id</code>. Read <code>data.items</code> and increase <code>offset</code> by the number received until you reach <code>data.total</code>. Use <code>q</code> to search. Pages contain up to 100 rows.</p>

@@ -147,7 +147,10 @@
     const sensitive = (op.path === '/auth/login' || op.path === '/tokens') && op.method === 'POST';
     if (lang === 'cURL') {
       const lines = ['curl --fail-with-body -X ' + op.method + ' "$IMONITOR_URL' + path + '"'];
-      if (auth) lines.push('-H "Authorization: Bearer $IMONITOR_TOKEN"');
+      if (auth) {
+        lines[0] = 'printf \'Authorization: Bearer %s\\n\' "$IMONITOR_TOKEN" |\n  ' + lines[0];
+        lines.push('-H @-');
+      }
       if (body) lines.push("-H 'Content-Type: application/json'", sensitive && !auth
         ? '--data-binary @login.json' : "--data-binary '" + JSON.stringify(body).replaceAll("'", "'\\''") + "'");
       if (sensitive) lines.push('--output grant.json');
