@@ -4,6 +4,92 @@ Profiles fill in settings for real transports; they do not introduce proprietary
 IP protocol numbers or promise a measured latency improvement. Saved tunnels
 retain their existing settings until explicitly edited.
 
+## Performance presets
+
+Use `GET /api/v1/profiles` for the current choices. Submit `performance_profile`
+and `security_profile` alongside the configuration when creating or editing a
+tunnel. Omitted values preserve custom parameters. The saved record contains
+the effective settings. A history label matches those settings exactly, so an
+edit can change the label to Custom. Observation-only definitions require
+Custom in both selectors and never acquire new forwarding settings.
+
+| Performance ID | MTU | Overlay MTU | TCP or ICMP lanes | Check interval | Timeout |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `balanced` | 1400 | 1360 | 1 | 60 s | 3 s |
+| `low_latency` | 1320 | 1280 | 1 | 15 s | 2 s |
+| `high_throughput` | 1420 | 1380 | 4 | 60 s | 4 s |
+| `low_resource` | 1400 | 1360 | 1 | 180 s | 3 s |
+| `high_stability` | 1280 | 1280 | 1 | 30 s | 8 s |
+| `custom` | Supplied | Supplied | Supplied | Supplied | Supplied |
+
+The overlay column applies to ESP, native TUN, SSH in either direction and the
+five daemon adapters. Other managed protocols use the first MTU column.
+Lane counts apply only to native TUN TCP and ICMP. Choose matching MTU and
+lane settings on both peers. More lanes can reorder traffic. Short timeouts
+can cause spurious failures, and longer intervals delay detection. Actual
+path MTU and throughput depend on the network. Measure before widening the
+packet size. Presets leave the host routing table, congestion control and
+kernel buffer defaults alone.
+
+## Security policies and compatibility
+
+The protocol catalog at `GET /api/v1/protocols` returns local executable
+availability, controls, requirements, available security policies and
+warnings. Local readiness covers common binaries in standard Linux locations.
+Verify kernel support, optional transport tools, daemon versions, firewall
+access, peer readiness and credential validity separately.
+
+| Protocol | Security choices in addition to Custom | Authentication and operational requirements |
+| --- | --- | --- |
+| WireGuard | Standard, Enhanced, Strict | Static peer public key, optional independent PSK, automatic session key management |
+| OpenVPN | Standard, Enhanced, Strict | OpenVPN 2.6+, mutual TLS, UDP 1194 by default |
+| fastd | Standard, Enhanced, Strict | fastd 22+, pinned peer key, UDP 10000 |
+| Nebula | Standard, Enhanced, Strict | Nebula 1.9+, CA-signed peer identities, UDP 4242 |
+| tinc | Standard, Enhanced, Strict | tinc 1.1, SPTPS Ed25519 peer keys, TCP and UDP 655. Choose an unprivileged port for Strict |
+| Yggdrasil | Standard, Enhanced, Strict | Yggdrasil 0.5.x, TLS pinned peer keys, TCP 9443, key-derived IPv6 inner addresses |
+| Managed ESP | Standard, Enhanced | CBC/HMAC with HKDF, manual peer rotation, no automatic rekey or forward secrecy |
+| Outgoing SSH | Standard, Enhanced | Verified host key, authenticated login, point-to-point TUN enabled |
+| Reverse SSH | None | The independent SSH server sets identity and access policy |
+| GRE, GRETAP, IPIP, IPv4 in IP, SIT, GUE, VXLAN, GENEVE, L2TP and native TUN | None | No authenticated encryption. Use a trusted path or a separate encrypted layer |
+| EtherIP | None | Observation only, externally managed |
+
+* `standard` requires a supported authenticated transport and validates its
+  configuration. Changing the policy never changes the protocol or creates
+  matching secrets on a remote server.
+* `enhanced` also requires distinct unicast inner and outer address pairs and
+  a separate source interface. Outgoing SSH needs a private key and no
+  password. WireGuard excludes default routes in AllowedIPs.
+* `strict` adds unprivileged listener ports. If speed testing is enabled, use
+  a separate unprivileged port and a random token of at least 32 characters.
+  WireGuard requires a dedicated PSK and the peer's sole /32 or /128 host route.
+* `custom` leaves all normal adapter checks active. An unencrypted protocol
+  stays unencrypted. Security policies validate a requested configuration at
+  save time. Reapply the policy when making changes through an older client.
+
+## SSH and WireGuard upgrade checks
+
+**Before upgrading an outgoing SSH tunnel**, verify the SSH server's host public
+key and fingerprint through a trusted channel such as its console. Install
+that public key in the service account's `~/.ssh/known_hosts` or system
+`/etc/ssh/ssh_known_hosts`. For a nonstandard port the host field uses
+`[192.0.2.2]:2222`. Use the actual peer IP and port. A service may instead set
+`IMONITOR_SSH_KNOWN_HOSTS` to a protected absolute file path containing only
+letters, numbers, slashes, underscores, dots and dashes. This replaces both
+default host files. Missing or mismatched entries now stop setup. Verify any
+replacement before updating the trusted file. The client never accepts a
+first contact automatically.
+
+Use a dedicated SSH account with only the permissions needed for the peer
+TUN device. Key authentication takes precedence over password authentication.
+The password fallback uses a private pipe to sshpass. Temporary private keys
+and WireGuard configuration files require a writable `/run` on Linux. The
+service creates exclusive 0600 files and removes them after setup, including
+on failure. Keep the node database and backups accessible only to the service
+operator. WireGuard rejects malformed or all-zero keys and reused PSKs.
+Generate a new private key locally when rotating, exchange public keys through
+a trusted channel and update both peers together. Test the handshake and a
+bound inner connection before declaring the change complete.
+
 ## Choosing a profile
 
 | Profile | Transport | Use and limits |
@@ -110,8 +196,7 @@ being silently ignored. Monitoring an existing interface does not apply packet
 settings or change its addresses.
 
 Managed GUE listeners are reused across monitoring cycles instead of deleting
-and recreating their shared receive socket. Native forwarding buffers and wire
-framing are otherwise preserved. See [protocol-validation.md](protocol-validation.md)
+and recreating their shared receive socket. Native TUN TCP reads into MTU-sized lane buffers after a framing prefix and waits for descriptor readiness. The two-byte frame format remains compatible. See [transport measurements](transport-validation-2.2.0.md) for throughput tradeoffs. See [protocol-validation.md](protocol-validation.md)
 for the required Linux acceptance and performance comparison before release.
 
 Sources: [iproute2 link options](https://man7.org/linux/man-pages/man8/ip-link.8.html),

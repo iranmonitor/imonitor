@@ -3,7 +3,8 @@ mod esp_state;
 mod esp_watchdog;
 mod esp_outer;
 mod daemons;
-pub(crate) use daemons::daemon_installed;
+mod tunnel_auth;
+pub(crate) use daemons::{daemon_installed, daemon_preflight};
 
 use crate::config::{
     AgentConfig, CheckDefinition, DnsCheck, DnsRecordType, EspCipher, EspKeyDerivation, FtpCheck, IcmpCheck, IpVersion,
@@ -27,7 +28,9 @@ use std::net::{
 #[cfg(target_os = "linux")]
 use std::os::raw::{c_char, c_int, c_short, c_ulong};
 #[cfg(unix)]
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::OpenOptionsExt;
+#[cfg(all(test, unix))]
+use std::os::unix::fs::PermissionsExt;
 #[cfg(unix)]
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
@@ -48,7 +51,9 @@ pub fn run_cycle(config: &AgentConfig, state: &mut PersistedState) -> AgentSnaps
     thread::scope(|scope| {
         // Bound monitor probes now that installations have no monitor limit.
         // Existing tunnel runtime children and forwarding lanes are unaffected.
-        let workers = config.checks.len().min(64);
+        let limit = std::env::var("IMONITOR_CHECK_WORKERS").ok()
+            .and_then(|s| s.parse::<usize>().ok()).unwrap_or(16).clamp(1,64);
+        let workers = config.checks.len().min(limit);
         let mut handles = Vec::with_capacity(workers);
         for _ in 0..workers {
             let state_handle = Arc::clone(&shared_state);
@@ -341,6 +346,7 @@ fn run_tun_connector(
     packet_limit: usize,
     source_ip: Option<IpAddr>,
 ) -> Result<(), String> {
+    let mut failures = 0u32;
     loop {
         let mut streams = Vec::with_capacity(addresses.len());
         let mut connect_failed = false;
@@ -359,10 +365,15 @@ fn run_tun_connector(
             }
         }
         if connect_failed {
-            thread::sleep(Duration::from_millis(250));
+            drop(streams);
+            failures = failures.saturating_add(1);
+            let delay = (250u64 << failures.saturating_sub(1).min(5)).min(8_000);
+            let jitter = unix_now_millis() as u64 % (delay / 5 + 1);
+            thread::sleep(Duration::from_millis(delay + jitter));
             continue;
         }
 
+        failures = 0;
         if let Err(error) = bridge_tun_and_streams(&tun, streams, packet_limit) {
             if is_transient_tunnel_stream_error(&error) {
                 thread::sleep(Duration::from_millis(200));
@@ -420,9 +431,7 @@ fn bridge_tun_and_streams(tun: &fs::File, streams: Vec<TcpStream>, packet_limit:
     let mut handles = Vec::new();
 
     for stream in streams {
-        let mut stream_reader = stream
-            .try_clone()
-            .map_err(|error| format!("failed to clone tunnel stream reader: {error}"))?;
+        let mut stream_reader = stream;
         let reader_running = Arc::clone(&running);
         let tun_writer = Arc::clone(&tun_writer);
         let tx = result_tx.clone();
@@ -465,7 +474,7 @@ fn bridge_single_inbound_stream(
     packet_limit: usize,
 ) -> io::Result<()> {
     let mut size_buffer = [0_u8; 2];
-    let mut packet = vec![0_u8; u16::MAX as usize];
+    let mut packet = vec![0_u8; packet_limit.min(u16::MAX as usize)];
     loop {
         if !running.load(AtomicOrdering::Relaxed) {
             return Ok(());
@@ -494,16 +503,17 @@ fn bridge_tun_outbound_streams(
     running: &AtomicBool,
     packet_limit: usize,
 ) -> io::Result<()> {
-    let mut packet = vec![0_u8; 65_536];
-    let mut frame = Vec::with_capacity(65_538);
+    // Read directly behind the two-byte length. Keep one byte above the
+    // configured MTU so a truncated oversize frame is detected and rejected.
+    let mut frame = vec![0_u8; 3 + packet_limit.min(u16::MAX as usize)];
     let mut lane_index = 0_usize;
     loop {
         if !running.load(AtomicOrdering::Relaxed) {
             return Ok(());
         }
-        match tun_reader.read(&mut packet) {
+        match tun_reader.read(&mut frame[2..]) {
             Ok(0) => {
-                thread::sleep(Duration::from_millis(10));
+                return Err(io::ErrorKind::UnexpectedEof.into());
             }
             Ok(packet_len) => {
                 validate_tun_packet_size(packet_len, packet_limit)?;
@@ -512,17 +522,39 @@ fn bridge_tun_outbound_streams(
                 })?;
                 let writer = &mut stream_writers[lane_index % stream_writers.len()];
                 lane_index = lane_index.wrapping_add(1);
-                frame.clear();
-                frame.extend_from_slice(&packet_len.to_be_bytes());
-                frame.extend_from_slice(&packet[..packet_len as usize]);
-                writer.write_all(&frame)?;
+                frame[..2].copy_from_slice(&packet_len.to_be_bytes());
+                writer.write_all(&frame[..2 + usize::from(packet_len)])?;
             }
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                thread::sleep(Duration::from_millis(10));
+                wait_tun_ready(tun_reader, false)?;
             }
             Err(error) => return Err(error),
         }
     }
+}
+
+// The TUN file is nonblocking. A bounded readiness wait avoids 10 ms
+// packet stalls while still noticing worker cancellation on an idle device.
+#[cfg(target_os = "linux")]
+fn wait_tun_ready(file: &fs::File, writing: bool) -> io::Result<()> {
+    let mut fd = libc::pollfd {
+        fd: file.as_raw_fd(),
+        events: if writing { libc::POLLOUT } else { libc::POLLIN },
+        revents: 0,
+    };
+    // SAFETY: the borrowed file outlives poll, which receives one valid pollfd.
+    if unsafe { libc::poll(&mut fd, 1, 100) } < 0 {
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted { return Err(error); }
+    } else if fd.revents & (libc::POLLNVAL | libc::POLLHUP | libc::POLLERR) != 0 {
+        return Err(io::Error::new(io::ErrorKind::BrokenPipe, "TUN device unavailable"));
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn wait_tun_ready(_: &fs::File, _: bool) -> io::Result<()> {
+    Err(io::ErrorKind::Unsupported.into())
 }
 
 fn validate_tun_packet_size(size: usize, limit: usize) -> io::Result<()> {
@@ -574,7 +606,7 @@ fn write_tun_packet(
                 ))
             }
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                thread::sleep(Duration::from_millis(10));
+                wait_tun_ready(tun, true)?;
             }
             Err(error) => return Err(error),
         }
@@ -1745,23 +1777,14 @@ pub fn validate_tunnel_configuration(check: &TunnelCheck) -> Result<(), String> 
         }
     }
     if check.auto_create_interface && matches!(check.protocol, TunnelProtocol::Ssh) {
+        tunnel_auth::validate_ssh(check)?;
         let peer = check.inner_probe.as_deref().ok_or_else(|| "Managed SSH tunnels require the peer's inner tunnel IP.".to_string())?;
         if peer.trim().parse::<IpAddr>().is_err() {
             return Err("SSH peer tunnel addresses must be IP literals, without a CIDR prefix or shell text.".to_string());
         }
     }
     if check.auto_create_interface && matches!(check.protocol, TunnelProtocol::Wireguard) {
-        for (label, key, required) in [
-            ("WireGuard private key", check.wireguard_private_key.as_deref(), true),
-            ("WireGuard peer public key", check.wireguard_peer_public_key.as_deref(), true),
-            ("WireGuard preshared key", check.wireguard_preshared_key.as_deref(), false),
-        ] {
-            if let Some(key) = key {
-                if decode_base64_lenient(key).map_or(true, |bytes| bytes.len() != 32) {
-                    return Err(format!("{label} must be a valid base64-encoded 32-byte WireGuard key."));
-                }
-            } else if required { return Err(format!("{label} is required for managed WireGuard tunnels.")); }
-        }
+        tunnel_auth::validate_wg(check)?;
     }
     if check.auto_create_interface && check.protocol == TunnelProtocol::Esp && check.esp_cipher == EspCipher::AesCbcHmacSha256
         && check.esp_key_derivation != EspKeyDerivation::HkdfSha256 {
@@ -4016,7 +4039,6 @@ fn evaluate_tunnel_interface(
 #[derive(Default)]
 struct ManagedChildren {
     children: Vec<Child>,
-    temp_paths: Vec<PathBuf>,
     // Keep private configuration and exclusive claims until all children exit.
     daemon: Option<daemons::Lease>,
 }
@@ -4024,10 +4046,6 @@ struct ManagedChildren {
 impl ManagedChildren {
     fn push(&mut self, child: Child) {
         self.children.push(child);
-    }
-
-    fn add_temp_path(&mut self, path: PathBuf) {
-        self.temp_paths.push(path);
     }
 
     fn is_running(&mut self) -> bool {
@@ -4111,9 +4129,6 @@ impl Drop for ManagedChildren {
         for child in &mut self.children {
             let _ = child.kill();
             let _ = child.wait();
-        }
-        for path in &self.temp_paths {
-            let _ = fs::remove_file(path);
         }
     }
 }
@@ -4244,7 +4259,7 @@ fn run_ssh_tunnel(
 
     if !check.auto_create_interface { return evaluate_tunnel_interface(check, &interface, state, observed_at, started, details); }
     match validate_bound_outer_interface(check, &mut details)
-        .and_then(|()| ensure_persistent_tunnel_runtime(check, &mut details, |details| spawn_ssh_runtime(check, &interface, details))) {
+        .and_then(|()| ensure_persistent_tunnel_runtime(check, &mut details, |details| tunnel_auth::start_ssh(check, &interface, details))) {
         Ok(()) => (),
         Err(error) => {
             return make_result(
@@ -4648,172 +4663,6 @@ fn spawn_tun_runtime(
     }
 
     Ok(runtime)
-}
-
-fn spawn_ssh_runtime(
-    check: &TunnelCheck,
-    interface: &str,
-    details: &mut BTreeMap<String, Value>,
-) -> Result<ManagedChildren, String> {
-    let outer_remote = check
-        .outer_remote
-        .as_deref()
-        .ok_or_else(|| "SSH tunnel creation needs Outer Remote set to the peer SSH host".to_string())?;
-    let unit = ssh_tun_unit(interface)?;
-    let ssh_port = check.transport_port.unwrap_or(22);
-    let username = check
-        .ssh_username
-        .as_deref()
-        .filter(|value| !value.trim().is_empty())
-        .unwrap_or("root");
-    let auth = prepare_ssh_auth(check)?;
-    let mut runtime = ManagedChildren::default();
-    if let Some(path) = &auth.private_key_path {
-        runtime.add_temp_path(path.clone());
-    }
-    details.insert("managed_tunnel_mode".to_string(), json!("ssh"));
-    details.insert("ssh_tun_unit".to_string(), json!(unit));
-    details.insert("ssh_endpoint".to_string(), json!(format!("{username}@{outer_remote}:{ssh_port}")));
-
-    runtime.push(spawn_ssh_child(
-        &auth,
-        username,
-        outer_remote,
-        ssh_port,
-        unit,
-        check.local_outer.as_deref(),
-    )?);
-    wait_for_interface(interface, check.timeout_ms.max(4_000))?;
-
-    let local_ip = resolved_inner_local_ip(check)?;
-    if let Some(peer_ip) = check.inner_probe.as_deref() {
-        let mtu_args = check.mtu.map(|mtu| format!(" mtu {mtu}")).unwrap_or_default();
-        let remote_command = format!(
-            "ip link set dev tun{unit}{mtu_args} up && ip address replace {peer_ip} peer {local_ip} dev tun{unit}"
-        );
-        run_ssh_command(&auth, username, outer_remote, ssh_port, &remote_command, check.local_outer.as_deref())?;
-    }
-
-    Ok(runtime)
-}
-
-struct SshAuthMaterial {
-    password: Option<String>,
-    private_key_path: Option<PathBuf>,
-}
-
-fn prepare_ssh_auth(check: &TunnelCheck) -> Result<SshAuthMaterial, String> {
-    if let Some(private_key) = check
-        .ssh_private_key
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-    {
-        let path = PathBuf::from(format!(
-            "/tmp/iranmonitor-ssh-key-{}-{}",
-            stable_tunnel_id(&check.id),
-            unix_now()
-        ));
-        fs::write(&path, format!("{private_key}\n"))
-            .map_err(|error| format!("failed to write temporary SSH private key: {error}"))?;
-        #[cfg(unix)]
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))
-            .map_err(|error| format!("failed to secure temporary SSH private key: {error}"))?;
-        return Ok(SshAuthMaterial {
-            password: None,
-            private_key_path: Some(path),
-        });
-    }
-
-    Ok(SshAuthMaterial {
-        password: check
-            .ssh_password
-            .as_deref()
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(str::to_string),
-        private_key_path: None,
-    })
-}
-
-fn spawn_ssh_child(
-    auth: &SshAuthMaterial,
-    username: &str,
-    host: &str,
-    port: u16,
-    unit: u16,
-    local_outer: Option<&str>,
-) -> Result<Child, String> {
-    let mut args = vec![
-        "-N".to_string(),
-        "-T".to_string(),
-        "-o".to_string(),
-        "ExitOnForwardFailure=yes".to_string(),
-        "-o".to_string(),
-        "StrictHostKeyChecking=no".to_string(),
-        "-o".to_string(),
-        "UserKnownHostsFile=/dev/null".to_string(),
-        "-o".to_string(),
-        "ServerAliveInterval=5".to_string(),
-        "-o".to_string(),
-        "ServerAliveCountMax=2".to_string(),
-        "-o".to_string(),
-        "Tunnel=point-to-point".to_string(),
-        "-w".to_string(),
-        format!("{unit}:{unit}"),
-        "-p".to_string(),
-        port.to_string(),
-    ];
-    if let Some(path) = &auth.private_key_path {
-        // Private-key material is held only for the lifetime of this helper.
-        args.push("-i".to_string());
-        args.push(path.to_string_lossy().to_string());
-    }
-    if let Some(local) = local_outer { args.extend(string_args(&["-b", local])); }
-    args.push(format!("{username}@{host}"));
-
-    if let Some(password) = &auth.password {
-        let mut command_args = vec!["-p".to_string(), password.clone(), "ssh".to_string()];
-        command_args.extend(args);
-        spawn_quiet_child("sshpass", command_args)
-    } else {
-        spawn_quiet_child("ssh", args)
-    }
-}
-
-fn run_ssh_command(
-    auth: &SshAuthMaterial,
-    username: &str,
-    host: &str,
-    port: u16,
-    remote_command: &str,
-    local_outer: Option<&str>,
-) -> Result<(), String> {
-    let mut args = vec![
-        "-o".to_string(),
-        "StrictHostKeyChecking=no".to_string(),
-        "-o".to_string(),
-        "UserKnownHostsFile=/dev/null".to_string(),
-        "-p".to_string(),
-        port.to_string(),
-    ];
-    if let Some(path) = &auth.private_key_path {
-        args.push("-i".to_string());
-        args.push(path.to_string_lossy().to_string());
-    }
-    if let Some(local) = local_outer { args.extend(string_args(&["-b", local])); }
-    args.push(format!("{username}@{host}"));
-    args.push(remote_command.to_string());
-
-    if let Some(password) = &auth.password {
-        let mut command_args = vec!["-p".to_string(), password.clone(), "ssh".to_string()];
-        command_args.extend(args);
-        run_command_owned("sshpass", command_args)
-            .map_err(|error| format!("failed to configure remote SSH tunnel peer: {error}"))
-    } else {
-        run_command_owned("ssh", args)
-            .map_err(|error| format!("failed to configure remote SSH tunnel peer: {error}"))
-    }
 }
 
 fn resolved_inner_local_cidr(check: &TunnelCheck) -> Result<String, String> {
@@ -5828,7 +5677,7 @@ fn resolve_configured_inner_local_ip(check: &TunnelCheck) -> Option<String> {
     derive_inner_local_cidr(check).and_then(|cidr| extract_ip_from_cidr(&cidr))
 }
 
-fn extract_ip_from_cidr(value: &str) -> Option<String> {
+pub(crate) fn extract_ip_from_cidr(value: &str) -> Option<String> {
     let trimmed = value.trim();
     if trimmed.is_empty() {
         return None;
@@ -6136,34 +5985,8 @@ fn configure_wireguard_interface(
     config_text.push_str(&format!("Endpoint = {}\n", wireguard_endpoint(endpoint_host, endpoint_port)));
     config_text.push_str("PersistentKeepalive = 25\n");
 
-    let temp_dir = wireguard_config_directory();
-    let temp_path = temp_dir.join(format!(
-        "iranmonitor-wireguard-{}-{}.conf",
-        interface,
-        unix_now()
-    ));
-    fs::write(&temp_path, config_text)
-        .map_err(|error| format!("failed to write temporary WireGuard config: {error}"))?;
-    #[cfg(unix)]
-    fs::set_permissions(&temp_path, fs::Permissions::from_mode(0o600))
-        .map_err(|error| format!("failed to secure temporary WireGuard config: {error}"))?;
-    let result = run_command_owned(
-        "wg",
-        vec![
-            "syncconf".to_string(),
-            interface.to_string(),
-            temp_path.to_string_lossy().to_string(),
-        ],
-    )
-    .map_err(|error| format!("failed to configure WireGuard interface {interface}: {error}"));
-    let _ = fs::remove_file(&temp_path);
-    result?;
-
+    tunnel_auth::sync_wireguard(interface, &config_text)?;
     details.insert("wireguard_configured".to_string(), json!(true));
-    details.insert(
-        "wireguard_config_path".to_string(),
-        json!(temp_dir.to_string_lossy().to_string()),
-    );
     Ok(())
 }
 
@@ -6171,20 +5994,6 @@ fn wireguard_endpoint(host: &str, port: u16) -> String {
     let host = host.trim();
     if host.contains(':') && !host.starts_with('[') { format!("[{host}]:{port}") }
     else { format!("{host}:{port}") }
-}
-
-fn wireguard_config_directory() -> PathBuf {
-    let preferred = PathBuf::from("/etc/wireguard");
-    if preferred.exists() {
-        return preferred;
-    }
-    if fs::create_dir_all(&preferred).is_ok() {
-        return preferred;
-    }
-    if let Ok(current) = std::env::current_dir() {
-        return current;
-    }
-    PathBuf::from("/tmp")
 }
 
 fn ensure_tunnel_inner_address(
@@ -6435,6 +6244,9 @@ fn run_esp_tunnel(
     started: Instant,
     mut details: BTreeMap<String, Value>,
 ) -> CheckResult {
+    details.insert("esp_local_status".into(), json!("unverified"));
+    details.insert("esp_peer_status".into(), json!("unverified"));
+    details.insert("esp_repairs".into(), json!([]));
     if !check.auto_create_interface {
         details.insert("esp_watchdog_status".into(), json!("observing"));
         details.insert("esp_key_management".into(), json!("external"));
@@ -6449,47 +6261,46 @@ fn run_esp_tunnel(
             details.insert("esp_key_management".to_string(), json!("manual shared secret; no automatic rekey or forward secrecy; WireGuard is the recommended Secure profile"));
         }
     }
-    if let Some(interface) = &check.interface {
-        details.insert("interface".to_string(), json!(interface));
-        details.insert(
-            "auto_create_interface".to_string(),
-            json!(check.auto_create_interface),
-        );
-        if let Err(error) = ensure_managed_tunnel_interface(check, &mut details) {
+    let Some(interface) = &check.interface else {
+        return make_result(&check.id, "tunnel", CheckStatus::Degraded,
+            "Specify the ESP interface to verify the local path and bind the protected probe",
+            observed_at, started, None, Some(check.ip_version), None, details);
+    };
+    details.insert("interface".into(), json!(interface));
+    details.insert("auto_create_interface".into(), json!(check.auto_create_interface));
+    if check.auto_create_interface {
+        if esp_watchdog::restore(check, state)
+            .and_then(|_| ensure_managed_tunnel_interface(check, &mut details)).is_err()
+        {
+            let reason = details.get("esp_watchdog_reason").and_then(Value::as_str)
+                .unwrap_or("ESP inspection unavailable or already in progress. Retry after the current check.").to_owned();
             return make_result(
-                &check.id,
-                "tunnel",
-                CheckStatus::Down,
-                error,
-                observed_at,
-                started,
-                None,
-                Some(check.ip_version),
-                Some(interface.clone()),
-                details,
+                &check.id, "tunnel", CheckStatus::Down, reason, observed_at, started, None,
+                Some(check.ip_version), Some(interface.clone()), details,
             );
         }
-    }
-
-    let state_present = if check.auto_create_interface {
-        // The managed path verified the exact pair and all three policies.
-        check.interface.is_some() && details.contains_key("esp_configuration_reused")
     } else {
-        if check.local_outer.is_none() && check.outer_remote.is_none() {
-            return make_result(&check.id, "tunnel", CheckStatus::Degraded,
-                "Specify an outer endpoint to identify the external ESP association",
-                observed_at, started, None, Some(check.ip_version), check.interface.clone(), details);
+        // External checks can establish path evidence without credentials.
+        // Never pass these checks through a provisioner or infer healthy
+        // forwarding from an unrelated association or an unbound ping.
+        let selected = match esp_outer::inspect(check, &mut details) {
+            Ok(selected) => selected,
+            Err(reason) => {
+                details.insert("esp_watchdog_reason".into(), json!(reason));
+                return make_result(&check.id, "tunnel", CheckStatus::Degraded, reason,
+                    observed_at, started, None, Some(check.ip_version), check.interface.clone(), details);
+            }
+        };
+        if esp_link::inspect_external(&selected, &mut details).is_err() {
+            let drift = details.get("esp_local_status") == Some(&json!("drift"));
+            let reason = if drift { "External ESP link, inner address or peer route unavailable. Check its network manager." }
+                else { "External ESP path unverified. Check the XFRM interface, inner addresses, two directional states and three required host policies." };
+            details.insert("esp_watchdog_reason".into(), json!(reason));
+            return make_result(&check.id, "tunnel", if drift { CheckStatus::Down } else { CheckStatus::Degraded },
+                reason, observed_at, started, None, Some(check.ip_version), check.interface.clone(), details);
         }
-        match run_command_capture("ip", &["xfrm", "state", "list", "nokeys"]) {
-            Ok(output) => xfrm_state_matches(&output, check.local_outer.as_deref(), check.outer_remote.as_deref()),
-            Err(error) => return make_result(
-                &check.id, "tunnel", CheckStatus::Down, format!("Cannot inspect ESP state: {error}"),
-                observed_at, started, None, Some(check.ip_version), None, details,
-            ),
-        }
-    };
-
-    details.insert("xfrm_state_present".to_string(), json!(state_present));
+    }
+    details.insert("xfrm_state_present".to_string(), json!(true));
     if let Some(local_outer) = &check.local_outer {
         details.insert("local_outer".to_string(), json!(local_outer));
     }
@@ -6511,6 +6322,8 @@ fn run_esp_tunnel(
                 .map(|previous| counters.tx_packets.saturating_sub(previous.tx_packets))
                 .unwrap_or(0);
 
+            details.insert("rx_bytes".into(), json!(counters.rx_bytes));
+            details.insert("tx_bytes".into(), json!(counters.tx_bytes));
             details.insert("rx_packets".to_string(), json!(counters.rx_packets));
             details.insert("tx_packets".to_string(), json!(counters.tx_packets));
             details.insert("rx_packets_delta".to_string(), json!(rx_delta));
@@ -6518,28 +6331,8 @@ fn run_esp_tunnel(
         }
     }
 
-    if !state_present {
-        return make_result(
-            &check.id,
-            "tunnel",
-            CheckStatus::Down,
-            "matching xfrm state was not found",
-            observed_at,
-            started,
-            None,
-            Some(check.ip_version),
-            check.outer_remote.clone(),
-            details,
-        );
-    }
-
     if let Some(inner_probe) = &check.inner_probe {
         details.insert("inner_probe".to_string(), json!(inner_probe));
-        let Some(interface) = check.interface.as_deref() else {
-            return make_result(&check.id, "tunnel", CheckStatus::Degraded,
-                "Specify the ESP interface for a protected inner probe",
-                observed_at, started, None, Some(check.ip_version), check.outer_remote.clone(), details);
-        };
         details.insert("inner_probe_bind".to_string(), json!(interface));
         match run_ping(
             inner_probe,
@@ -6551,12 +6344,13 @@ fn run_esp_tunnel(
                 if let Some(latency_ms) = outcome.latency_ms {
                     details.insert("inner_probe_rtt_ms".to_string(), json!(latency_ms));
                 }
-                details.insert("inner_probe_output".to_string(), json!(outcome.summary));
+                details.insert("esp_peer_status".into(), json!("reachable"));
+                esp_watchdog::peer_verified(check, &mut details);
                 return make_result(
                     &check.id,
                     "tunnel",
                     CheckStatus::Up,
-                    "esp xfrm state found and protected probe succeeded",
+                    "ESP local checks passed and protected probe succeeded",
                     observed_at,
                     started,
                     outcome.latency_ms,
@@ -6566,12 +6360,22 @@ fn run_esp_tunnel(
                 );
             }
             Err(error) => {
-                details.insert("esp_watchdog_status".into(), json!("peer_unreachable"));
+                // A missing binary or unavailable worker gives no peer evidence.
+                let silent = error == "ping failed: ping received no reply";
+                if silent {
+                    details.insert("esp_peer_status".into(), json!("unreachable"));
+                    if details.get("esp_watchdog_status") == Some(&json!("healthy")) {
+                        details.insert("esp_watchdog_status".into(), json!("peer_unreachable"));
+                    }
+                }
+                let reason = if silent { "ESP local checks passed. No response to the protected inner probe. Check the peer and ICMP policy." }
+                    else { "ESP local checks passed. Protected probe unavailable. Verify iputils-ping and permissions." };
+                details.entry("esp_watchdog_reason".into()).or_insert_with(|| json!(reason));
                 return make_result(
                     &check.id,
                     "tunnel",
-                    CheckStatus::Down,
-                    format!("xfrm state found but protected probe failed: {error}"),
+                    if silent { CheckStatus::Down } else { CheckStatus::Degraded },
+                    reason,
                     observed_at,
                     started,
                     None,
@@ -6597,6 +6401,7 @@ fn run_esp_tunnel(
     )
 }
 
+#[cfg(test)]
 fn xfrm_state_matches(output: &str, expected_source: Option<&str>, expected_destination: Option<&str>) -> bool {
     let equal_address = |actual: &str, expected: &str| match (actual.parse::<IpAddr>(), expected.parse::<IpAddr>()) {
         (Ok(actual), Ok(expected)) => actual == expected,
@@ -7986,11 +7791,42 @@ mod tests {
         let check: TunnelCheck = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
         let interface = check.interface.as_deref().unwrap();
         assert!(check.id.starts_with("accept-") && (interface == "imtest0"
-            || interface == "imtest1" && check.protocol == TunnelProtocol::Esp), "only synthetic acceptance fixtures are allowed");
+            || matches!(interface, "imtest1" | "imtest2") && check.protocol == TunnelProtocol::Esp), "only synthetic acceptance fixtures are allowed");
         let mut details = BTreeMap::new();
         validate_tunnel_configuration(&check).unwrap();
+        if let Ok(reason) = std::env::var("IMONITOR_EXPECT_ESP_REFUSAL") {
+            assert_eq!(check.protocol, TunnelProtocol::Esp);
+            let state = Arc::new(Mutex::new(PersistedState::default()));
+            let result = run_tunnel(&check, &state, 60);
+            let value = |key: &str| result.details.get(key).and_then(Value::as_str).unwrap_or_default();
+            assert_ne!(result.status, CheckStatus::Up);
+            assert_eq!(result.details.get("esp_repairs"), Some(&json!([])));
+            assert_eq!(value("esp_peer_status"), "unverified");
+            match reason.as_str() {
+                "observe" | "unmanaged" => {
+                    assert_eq!(value("esp_watchdog_status"), "observing");
+                    assert_eq!(value("esp_local_status"), "drift");
+                    assert_eq!(check.auto_create_interface, reason == "observe");
+                }
+                "outer-address" => assert_eq!(value("esp_failure_group"), "outer_address:192.0.2.1"),
+                "outer-source" => assert_eq!(value("esp_failure_group"), "preferred_source:192.0.2.1:underlay0"),
+                "conflict" => assert!(value("esp_watchdog_reason").starts_with("ESP ownership conflict.")),
+                "hung" => {
+                    crate::guarded_ip::assert_ip_workers_reaped();
+                    assert_eq!(value("esp_local_status"), "unverified");
+                    assert_eq!(result.details.get("esp_underlay_ready"), Some(&json!(false)));
+                    assert_eq!(result.details.get("esp_failed_repairs"), Some(&json!(0)));
+                }
+                _ => panic!("unknown ESP fixture scenario"),
+            }
+            return;
+        }
         eprintln!("Fixture phase: first interface ensure begins for {}", check.id);
         ensure_managed_tunnel_interface(&check, &mut details).unwrap();
+        if let Ok(expected) = std::env::var("IMONITOR_EXPECT_ESP_REPAIRS") {
+            assert_eq!(check.protocol, TunnelProtocol::Esp);
+            assert_eq!(details["esp_repairs"].as_array().unwrap().len(), expected.parse::<usize>().unwrap());
+        }
         eprintln!("Fixture phase: first interface ensure completed for {}", check.id);
         if check.protocol == TunnelProtocol::Encap {
             let live = run_command_capture("ip", &["-d", "link", "show", "imtest0"]).unwrap();
@@ -8008,7 +7844,11 @@ mod tests {
         }
         assert_eq!(read_trimmed(format!("/sys/class/net/{interface}/ifindex").into()).unwrap(), if_index, "unchanged configuration recreated the device");
         assert_eq!(read_trimmed(format!("/sys/class/net/{interface}/mtu").into()).unwrap(), "1400");
-        if check.protocol == TunnelProtocol::Esp { assert_eq!(details.get("esp_configuration_reused"), Some(&json!(true))); }
+        if check.protocol == TunnelProtocol::Esp {
+            assert_eq!(details.get("esp_configuration_reused"), Some(&json!(true)));
+            assert_eq!(details.get("esp_repairs"), Some(&json!([])));
+            assert_eq!(details.get("esp_local_status"), Some(&json!("healthy")));
+        }
         if check.protocol == TunnelProtocol::Encap { assert_eq!(details.get("encap_receive_port_reused"), Some(&json!(true))); }
         if std::env::var("IMONITOR_EXPECT_PEER").as_deref() == Ok("silent") {
             assert_eq!(check.protocol, TunnelProtocol::Esp);
@@ -8016,6 +7856,8 @@ mod tests {
             let result = run_tunnel(&check, &state, 60);
             assert_eq!(result.status, CheckStatus::Down);
             assert_eq!(result.details.get("esp_watchdog_status"), Some(&json!("peer_unreachable")));
+            assert_eq!(result.details.get("esp_local_status"), Some(&json!("healthy")));
+            assert_eq!(result.details.get("esp_peer_status"), Some(&json!("unreachable")));
             assert_eq!(result.details.get("esp_repairs"), Some(&json!([])));
         }
         if std::env::var("IMONITOR_EXPECT_PEER").as_deref() == Ok("1") {
@@ -8025,6 +7867,10 @@ mod tests {
             eprintln!("Fixture phase: monitor with interface-bound inner probe completed for {}", check.id);
             println!("{}", serde_json::to_string_pretty(&result).unwrap());
             assert_eq!(result.status, CheckStatus::Up, "configured tunnel did not exchange real peer traffic: {}", result.message);
+            if check.protocol == TunnelProtocol::Esp {
+                assert_eq!(result.details.get("esp_peer_status"), Some(&json!("reachable")));
+                assert_eq!(result.details.get("inner_probe_bind"), Some(&json!(interface)));
+            }
         }
         println!("Managed runtime reused {} on {}", check.protocol.as_str(), check.id);
     }
