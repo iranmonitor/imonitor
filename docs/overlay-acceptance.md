@@ -128,3 +128,18 @@ testing repository. Qualify supported, security-maintained builds for the
 actual deployment system before rollout. The test does not establish
 compatibility across other distributions, firewalls, NAT or independent
 physical hosts.
+
+## Package provenance
+
+The signed x86-64 Alpine package indexes used for verification list the
+following software licenses. Check the notices in the actual packages if
+redistributing binaries. Each adapter invokes the program as a separate
+process. No new tunnel implementation is linked into iMonitor.
+
+| Program | Tested package | Alpine repository | Declared package license |
+| --- | --- | --- | --- |
+| [OpenVPN](https://openvpn.net/) | openvpn 2.6.23-r1 | 3.22 main | GPL-2.0-only with the OpenVPN OpenSSL exception |
+| [fastd](https://github.com/NeoRaider/fastd/) | fastd 23-r0 | edge testing | BSD-2-Clause and BSD-3-Clause |
+| [Nebula](https://github.com/slackhq/nebula) | nebula 1.9.5-r8 | 3.22 community | MIT |
+| [tinc](https://tinc-vpn.org/) | tinc-pre 1.1.18-r2 | 3.22 community | GPL-2.0-or-later |
+| [Yggdrasil](https://yggdrasil-network.github.io/) | yggdrasil 0.5.12-r10 | 3.22 community | LGPL-3.0-only |
