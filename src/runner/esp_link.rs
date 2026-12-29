@@ -119,8 +119,10 @@ impl Inner {
     }
 
     fn address_present(&self, name: &str, run: &mut Ip<'_>) -> Result<bool, String> {
-        let host = host_selector(&self.local.to_string());
-        let output = run(&["-j", self.family, "address", "show", "to", &host])?;
+        // iproute2 can emit empty objects for filtered IPv6 link-local
+        // addresses. Read the bounded family inventory and filter here so
+        // malformed output or a conflicting owner still forbids writes.
+        let output = run(&["-j", self.family, "address", "show"])?;
         let mut present = false;
         for dev in rows(&output)? {
             for addr in dev["addr_info"]
@@ -373,4 +375,32 @@ fn reconcile(
         inner.verify_effective_route(name, run)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ipv6_addresses_with_link_local_entries_preserve_conflict_checks() {
+        let inner = Inner {
+            local: "fd00::1".parse().unwrap(),
+            peer: "fd00::2".parse().unwrap(),
+            family: "-6",
+            prefix: 64,
+        };
+        let inspect = |records: Value| {
+            inner.address_present("esp0", &mut |args| {
+                assert_eq!(args, ["-j", "-6", "address", "show"]);
+                Ok(records.to_string())
+            })
+        };
+        let owned = json!({"ifname":"esp0","addr_info":[
+            {"local":"fd00::1","prefixlen":64}, {"local":"fe80::12","prefixlen":64}
+        ]});
+        let other = json!({"ifname":"other","addr_info":[{"local":"fd00::1","prefixlen":64}]});
+        assert!(inspect(json!([owned])).unwrap());
+        assert!(inspect(json!([owned, other])).is_err());
+        assert!(inspect(json!([owned, {"ifname":"eth1","addr_info":[{}]}])).is_err());
+    }
 }
