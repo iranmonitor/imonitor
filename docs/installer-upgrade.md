@@ -11,8 +11,8 @@ The prebuilt bundle targets x86-64 GNU/Linux with glibc 2.31 or later and
 systemd or OpenRC. ARM and Alpine/musl need native builds. Allow downtime for
 the backup and restart. First rehearse on a disposable copy. Save an independent
 offline backup of the runtime, database, executable, helper files, service unit
-and overrides. Also back up any external credential directories under
-`/etc/imonitor/peers` securely. Those directories are never overwritten by
+and overrides. Also back up the external credential directories
+`/etc/imonitor/peers` and `/etc/imonitor/agents` securely. Those directories are never overwritten by
 the installer.
 
 Check the active service name and its paths. Supported layouts include
@@ -42,6 +42,57 @@ do not reinstall packages by default. Install a compatible distribution
 `bpftool` for XDP network controls. The installer no longer downloads an
 unchecked fallback binary or requests an SSH server on Debian. Configure
 any required SSH server separately without interrupting administrative access.
+
+## Rehearse a pinned local release
+
+The private Linux candidate uses static x86-64 musl binaries and a separately
+built XDP object. The standard installer keeps its GNU/Linux distribution
+checks. For these instructions use a disposable x86-64 glibc host running
+systemd or OpenRC. The local option replaces the release downloads only.
+Normal package installation on a fresh machine can still need network access.
+
+Obtain the SHA-256 digest of the candidate manifest independently of the ZIP.
+Transfer the candidate archive to a private directory on the test host. Use
+an account trusted to perform the installation. Verify the installer **before**
+executing it as root.
+
+```bash
+set -euo pipefail
+umask 077
+stage=$(mktemp -d)
+unzip -q iMonitor-2.2.0-linux-amd64-candidate.zip -d "$stage"
+cd "$stage/imonitor-2.2.0"
+read -r -p 'Trusted SHA-256 of sha256sums.txt > ' digest
+[[ $digest =~ ^[0-9a-fA-F]{64}$ ]]
+printf '%s  sha256sums.txt\n' "$digest" | sha256sum -c -
+sha256sum -c sha256sums.txt
+sudo env IMONITOR_LOCAL_RELEASE_DIR="$PWD" IMONITOR_MANIFEST_SHA256="$digest" bash ./install.sh
+```
+
+Local staging rejects missing or symlinked assets and requires a pinned
+manifest. Copy nothing into an active installation manually. Verify the
+service, authentication, counters and history as described below. Keep the
+backup and the previous release together. For a live rollout wait for
+approval of the exact tested build on the target distribution.
+
+## Tunnel and database preflight
+
+- Pin outgoing SSH host keys in the service account's known hosts or
+  `/etc/ssh/ssh_known_hosts` after independently checking the fingerprint.
+  For a non-default port use the form `[192.0.2.2]:2222`. See
+  [SSH and WireGuard](tunnel-profiles.md#ssh-and-wireguard-upgrade-checks).
+- Preserve `monitor_state.json` with the database, including any suspended
+  [ESP recovery budget](esp-watchdog.md). Recheck the outer address and the
+  preferred source route after reboot. Coordinate legacy static GCM migration
+  on both ends before removing live state. Lost static GCM SAs cannot safely
+  be recreated. Leave externally managed tunnels in observation mode.
+- Check that SQLite and its journal files are regular, single-link files.
+  The node tightens file permissions to 0600. It migrates active session
+  cookies to SHA-256 digests and keeps existing passwords and tunnel
+  credentials. The database and backups still need protection at rest.
+- Upgrade both ends for authenticated v2 diagnostics. Old clients can still
+  contact a compatible v1 listener. Review test keys and exposure separately.
+  Set up optional [paired telemetry](remote-telemetry.md) only after upgrade.
 
 ## Run the installer
 

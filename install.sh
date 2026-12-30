@@ -82,6 +82,16 @@ set_download_endpoint() {
 }
 
 choose_download_endpoint() {
+  if [ -n "${IMONITOR_LOCAL_RELEASE_DIR:-}" ]; then
+    [[ $IMONITOR_LOCAL_RELEASE_DIR == /* && -d $IMONITOR_LOCAL_RELEASE_DIR && ! -L $IMONITOR_LOCAL_RELEASE_DIR ]] ||
+      fail "IMONITOR_LOCAL_RELEASE_DIR must point to an absolute directory without a symlink"
+    [[ ${IMONITOR_MANIFEST_SHA256:-} =~ ^[A-Fa-f0-9]{64}$ ]] ||
+      fail "local installation requires a trusted IMONITOR_MANIFEST_SHA256"
+    DOWNLOAD_BASE_URL="local:"
+    INSTALLER_URL="local:/install.sh"
+    log "using local release assets with pinned checksums"
+    return 0
+  fi
   local choice
   if [ -n "${IMONITOR_DOWNLOAD_ENDPOINT:-}" ]; then
     set_download_endpoint "${IMONITOR_DOWNLOAD_ENDPOINT}" || \
@@ -517,6 +527,15 @@ install_packages() {
 }
 
 fetch_release() {
+  if [ -n "${IMONITOR_LOCAL_RELEASE_DIR:-}" ]; then
+    local filename=${1##*/} asset
+    [[ $1 == "local:/$filename" && $filename =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ]] ||
+      fail "invalid local release asset name"
+    asset="$IMONITOR_LOCAL_RELEASE_DIR/$filename"
+    [[ -f $asset && ! -L $asset ]] || fail "missing or unsafe local release file $filename"
+    cp -- "$asset" "$2" || fail "cannot stage local release file $filename"
+    return 0
+  fi
   curl -q -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 10 \
     --max-time 180 --retry 2 --retry-max-time 240 "$1" -o "$2"
 }
@@ -956,7 +975,7 @@ main() {
   prepare_protocols "$package_manager"
   umask 077
 
-  log "downloading free iMonitor ${APP_VERSION} bundle"
+  log "staging free iMonitor ${APP_VERSION} bundle"
   fetch_release "$bundle_url" "$bundle_path"
   fetch_release "$sums_url" "$tmp_dir/sha256sums.txt"
   if [ -n "${IMONITOR_MANIFEST_SHA256:-}" ]; then
@@ -977,7 +996,7 @@ main() {
     extract_member "$bundle_path" "tools/$file" "$tmp_dir/bundle/$file"
     bash -n "$tmp_dir/bundle/$file"
   done
-  log "downloading source ip engine bundle"
+  log "staging source ip engine bundle"
   if fetch_release "$bpf_bundle_url" "$bpf_bundle_path"; then
     verify_bundle "${bpf_bundle_name}" "${tmp_dir}"
     extract_member "$bpf_bundle_path" imonitor-bpf "$tmp_dir/bpf/imonitor-bpf"

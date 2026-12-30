@@ -73,6 +73,7 @@ run_case() (
   IMONITOR_DOWNLOAD_ENDPOINT=github
   IMONITOR_PROTOCOLS=
   IMONITOR_MANIFEST_SHA256=
+  IMONITOR_LOCAL_RELEASE_DIR=
   unset INSTALLER_TEST_HELP_VERSION
   need_root() { :; }
   acquire_install_lock() { :; }
@@ -128,7 +129,7 @@ run_case() (
       ADMIN_PASSWORD=''
       if [ "$mode" = fresh ]; then ADMIN_PASSWORD=FRESH-ONLY-TEST-PASSWORD; fi
       ;;
-    packaged|previous-stable|corrupt-main|corrupt-helper|wrong-version|bad-db|bad-pin|bad-startup|missing-daemon|rollback)
+    packaged|local-assets|local-unpinned|local-wrong-pin|previous-stable|corrupt-main|corrupt-helper|wrong-version|bad-db|bad-pin|bad-startup|missing-daemon|rollback)
       ACTIVE_SERVICE=imonitor.service
       ;;
     node|custom-db|active-node)
@@ -188,6 +189,14 @@ EOF
     cp "$old_binary" "$CASE_ROOT/original-binary"
   fi
   case "$mode" in
+    local-assets|local-unpinned|local-wrong-pin)
+      IMONITOR_LOCAL_RELEASE_DIR="$TEST_ROOT/assets"
+      if [ "$mode" = local-assets ]; then
+        IMONITOR_MANIFEST_SHA256=$(sha256sum "$TEST_ROOT/assets/sha256sums.txt" | cut -d' ' -f1)
+      elif [ "$mode" = local-wrong-pin ]; then
+        printf -v IMONITOR_MANIFEST_SHA256 '%064d' 0
+      fi
+      ;;
     corrupt-main) CORRUPT=imonitor-v2.2.0-linux-amd64.zip ;;
     corrupt-helper) CORRUPT=imonitor-bpf-v2.2.0-amd64.zip ;;
     wrong-version) export INSTALLER_TEST_HELP_VERSION=1.2.2 ;;
@@ -228,7 +237,11 @@ EOF
     esac
   else
     if [ "$status" -ne 0 ]; then cat "$CASE_ROOT/installer.log" >&2; exit "$status"; fi
-    assert grep -Fq 'https://github.com/iranmonitor/imonitor/releases/download/v2.2.0/imonitor-v2.2.0-linux-amd64.zip' "$DOWNLOAD_LOG"
+    if [ "$mode" = local-assets ]; then
+      assert test "$(grep -c '^https://' "$DOWNLOAD_LOG" || true)" -eq 0
+    else
+      assert grep -Fq 'https://github.com/iranmonitor/imonitor/releases/download/v2.2.0/imonitor-v2.2.0-linux-amd64.zip' "$DOWNLOAD_LOG"
+    fi
     if [ "$mode" = fresh ] || [ "$mode" = generated ]; then
       assert grep -q '^init ' "$INSTALLER_TEST_BINARY_CALLS"
       assert grep -Fq 'FRESH-DATABASE' "$DB_PATH"
@@ -278,6 +291,9 @@ EOF
 
 run_case fresh-install fresh success
 run_case generated-password generated success
+run_case local-release-assets local-assets success
+run_case reject-unpinned-local-release local-unpinned failure
+run_case reject-bad-local-pin local-wrong-pin failure
 run_case previous-stable-2.1.0 previous-stable success
 run_case paid-1.2.2-packaged packaged success
 run_case original-node-service node success
@@ -326,4 +342,4 @@ tinc|tinc version 1.1pre18 (built recently)|tinc version 1.0.36
 yggdrasil|Build version: 0.5.5|Build version: 0.5.4
 VERSIONS
 )
-printf 'Installer fixtures: 22 passed\n'
+printf 'Installer fixtures: 25 passed\n'
