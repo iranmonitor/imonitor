@@ -70,8 +70,10 @@ access, peer readiness and credential validity separately.
 
 **Before upgrading an outgoing SSH tunnel**, verify the SSH server's host public
 key and fingerprint through a trusted channel such as its console. Install
-that public key in the service account's `~/.ssh/known_hosts` or system
-`/etc/ssh/ssh_known_hosts`. For a nonstandard port the host field uses
+that public key in `/etc/ssh/ssh_known_hosts`. The service account's
+`~/.ssh/known_hosts` can work on hosts that grant access to home directories.
+The supplied systemd unit sets `ProtectHome=true`, which hides that file.
+For a nonstandard port the host field uses
 `[192.0.2.2]:2222`. Use the actual peer IP and port. A service may instead set
 `IMONITOR_SSH_KNOWN_HOSTS` to a protected absolute file path containing only
 letters, numbers, slashes, underscores, dots and dashes. This replaces both

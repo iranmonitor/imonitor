@@ -7,8 +7,10 @@ tag cannot be used to upgrade to this version.
 
 ## Preflight
 
-The prebuilt bundle targets x86-64 GNU/Linux with glibc 2.31 or later and
-systemd or OpenRC. ARM and Alpine/musl need native builds. Allow downtime for
+The installer targets x86-64 GNU/Linux with glibc 2.31 or later and systemd
+or OpenRC. The private candidate contains static musl binaries. Its installer
+still checks the host distribution. ARM and Alpine require a separate build
+and installation procedure. Allow downtime for
 the backup and restart. First rehearse on a disposable copy. Save an independent
 offline backup of the runtime, database, executable, helper files, service unit
 and overrides. Also back up the external credential directories
@@ -43,6 +45,27 @@ do not reinstall packages by default. Install a compatible distribution
 unchecked fallback binary or requests an SSH server on Debian. Configure
 any required SSH server separately without interrupting administrative access.
 
+## Tunnel and database preflight
+
+- Verify outgoing SSH host key fingerprints independently. Pin each key
+  in `/etc/ssh/ssh_known_hosts` or use a service-readable file outside
+  home directories with `IMONITOR_SSH_KNOWN_HOSTS`. The shipped systemd
+  unit uses `ProtectHome=true` and hides the usual user-level file.
+  For a non-default port use the form `[192.0.2.2]:2222`. See
+  [SSH and WireGuard](tunnel-profiles.md#ssh-and-wireguard-upgrade-checks).
+- Preserve `monitor_state.json` with the database, including any suspended
+  [ESP recovery budget](esp-watchdog.md). Recheck the outer address and the
+  preferred source route after reboot. Coordinate legacy static GCM migration
+  on both ends before removing live state. Lost static GCM SAs cannot safely
+  be recreated. Leave externally managed tunnels in observation mode.
+- Check that SQLite and its journal files are regular, single-link files.
+  The node tightens file permissions to 0600. It migrates active session
+  cookies to SHA-256 digests and keeps existing passwords and tunnel
+  credentials. The database and backups still need protection at rest.
+- Upgrade both ends for authenticated v2 diagnostics. Old clients can still
+  contact a compatible v1 listener. Review test keys and exposure separately.
+  Set up optional [paired telemetry](remote-telemetry.md) only after upgrade.
+
 ## Rehearse a pinned local release
 
 The private Linux candidate uses static x86-64 musl binaries and a separately
@@ -74,25 +97,6 @@ manifest. Copy nothing into an active installation manually. Verify the
 service, authentication, counters and history as described below. Keep the
 backup and the previous release together. For a live rollout wait for
 approval of the exact tested build on the target distribution.
-
-## Tunnel and database preflight
-
-- Pin outgoing SSH host keys in the service account's known hosts or
-  `/etc/ssh/ssh_known_hosts` after independently checking the fingerprint.
-  For a non-default port use the form `[192.0.2.2]:2222`. See
-  [SSH and WireGuard](tunnel-profiles.md#ssh-and-wireguard-upgrade-checks).
-- Preserve `monitor_state.json` with the database, including any suspended
-  [ESP recovery budget](esp-watchdog.md). Recheck the outer address and the
-  preferred source route after reboot. Coordinate legacy static GCM migration
-  on both ends before removing live state. Lost static GCM SAs cannot safely
-  be recreated. Leave externally managed tunnels in observation mode.
-- Check that SQLite and its journal files are regular, single-link files.
-  The node tightens file permissions to 0600. It migrates active session
-  cookies to SHA-256 digests and keeps existing passwords and tunnel
-  credentials. The database and backups still need protection at rest.
-- Upgrade both ends for authenticated v2 diagnostics. Old clients can still
-  contact a compatible v1 listener. Review test keys and exposure separately.
-  Set up optional [paired telemetry](remote-telemetry.md) only after upgrade.
 
 ## Run the installer
 
