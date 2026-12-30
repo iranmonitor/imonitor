@@ -68,7 +68,11 @@ initialization. Restore the complete backup set when rolling back.
 ## Validation and release gates
 
 See [verification results](docs/verification-2.2.0.md), [transport measurements](docs/transport-validation-2.2.0.md),
+[tagged 2.1.0 comparison](docs/transport-comparison-2.2.0.md),
 [ESP fault injection](tests/fixtures/esp-README.md), [history benchmarks](docs/history-benchmark.md)
 and [browser reproduction](tests/fixtures/browser-README.md). Local emulation
 does not establish WAN performance. Keep this release gated on target-host
 testing, production packaging review and a realistic load and recovery test.
+Four-lane ICMP failed at the speed stage in the combined comparison and
+passed a separate retry. Keep this legacy carrier out of production until
+that intermittent failure and local credential exposure are addressed.

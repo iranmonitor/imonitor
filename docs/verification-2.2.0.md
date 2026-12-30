@@ -27,7 +27,7 @@ iputils 20240905 and SQLite 3.49.2. No debug test executable is in the package.
 | --- | --- |
 | Rust | 202 node tests passed, zero failed, 14 opted out of the default run. The BPF helper passed 13 tests, with its one Linux-only traffic-control test run separately and passed. Guest-only cases overlap these counts. |
 | XDP and traffic control | Packet assertions passed for TCP, UDP, options, exact protocol matching, ESP, zero checksums, fragments and malformed input. The Linux classifier preserved 11 protocol numbers. bpftool 7.6.0 with libbpf 1.6 loaded and pinned the XDP program and maps. Generic attach and detach succeeded on a synthetic veth. libbpf skipped the unused .eh_frame sections. |
-| Existing transports | All 21 kernel and TUN plans passed in one run, plus both OpenSSH roles and seven separate TUN carrier configurations. [Per-mode results](transport-validation-2.2.0.md#final-transport-pass) include payload counts, stream counts and rates. |
+| Existing transports | All 21 kernel and TUN plans passed in one run, plus both OpenSSH roles and seven separate TUN carrier configurations. [Per-mode results](transport-validation-2.2.0.md#final-transport-pass) include payload counts, stream counts and rates. A later [comparison](transport-comparison-2.2.0.md#four-lane-icmp-retest) had a four-lane ICMP speed failure followed by a successful isolated retry. |
 | Five new adapters | All five passed provisioning, two-peer traffic, peer-source rejection, counters, reuse, retirement, restart and cleanup. Fourteen adapter unit tests and two external CLI checks also passed on a development build. See [the adapter matrix](overlay-acceptance.md). |
 | Server telemetry | Nine synthetic states exercised HTTPS hostname verification, a pinned address, authentication, stale and invalid responses, redirects, file permissions, symlink rejection and registration changes. No reflected bearer value was returned. Retargeting hid the old sample immediately. |
 | API | Independent validation passed the official OpenAPI 3.1 schema dated 2022-10-07 and 25 JSON request examples. The Rust suite checks dispatch, permissions, revocation, conflict handling, pagination, idempotency, examples, references, unique operation IDs and documentation coverage. The browser exercised the explorer, authenticated operations and wizard. See [the complete route matrix](api-coverage.md). |
@@ -151,6 +151,11 @@ were tested separately from the IPv4 drift scenarios.
 
 ## Accuracy and performance
 
+The [tagged 2.1.0 comparison](transport-comparison-2.2.0.md) covers the
+existing modes separately from the repeated TUN benchmark below. Short
+single-run differences reflect substantial variation. The CSV includes
+payload counts, durations and signed changes by direction.
+
 | Measurement | Before | Candidate | Interpretation |
 | --- | ---: | ---: | --- |
 | Single-monitor SQL, 1,000 snapshots with 200 checks | 131.6–149.8 ms | 31.6–32.2 ms | Median over seven warm reads, newly indexed rows. Legacy rows took 131.5–137.1 ms. |
@@ -177,6 +182,12 @@ and elapsed time. The ESP fixture independently compared the count with
 directional protected traffic.
 
 ## Remaining release gates
+
+- In the [separate comparison with v2.1.0](transport-comparison-2.2.0.md#four-lane-icmp-retest),
+  29 of 30 candidate cases passed on the first attempt. Four-lane ICMP
+  failed during its speed stage after upload. The reverse-order isolated
+  retry passed both ways at 4.393 and 3.204 Mbit/s. The initial failure is
+  unresolved. Exclude legacy ICMP from rollout pending repeated trials.
 
 - Validate the intended GNU/Linux release artifacts on the deployment
   distribution. The private build is static musl. Full distribution installs,

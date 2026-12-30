@@ -96,5 +96,6 @@ delivery or a WAN. The test executable and script SHA-256 digests were
 
 The [final two-boot rerun](../../docs/verification-2.2.0.md#esp-release-requirement)
 includes the IPv6 address inventory correction, 413 additional control probes
-and updated session comparisons. A separate [OpenRC fixture](../openrc-reboot.sh)
-exercises service persistence with a real private ext4 guest disk.
+and updated session comparisons. Separate [OpenRC](../openrc-reboot.sh) and
+[systemd](../systemd-reboot.sh) fixtures verify the generated services across
+guest reboots with persistent private ext4 disks.

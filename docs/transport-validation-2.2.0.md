@@ -43,6 +43,13 @@ the actual server and reads its monitoring snapshots.
   automatic startup on every target OS, sustained WAN performance or
   interoperability with unrelated peers.
 
+## Tagged 2.1.0 comparison
+
+See [paired measurements by mode](transport-comparison-2.2.0.md) for a
+separate test of the existing implementations against the stable tag.
+The baseline, scheduling and trial counts differ from the repeated
+helper comparison that follows.
+
 ## Native TCP TUN comparison
 
 The [24 raw samples](transport-benchmark-2.2.0.csv) compare the development
@@ -163,5 +170,5 @@ The watchdog now inspects the full bounded family list, checks each owner
 and still blocks writes on malformed data. Both ESP families passed after
 the change. An intermittent /proc entry disappeared during one production
 carrier enumeration. The test tolerated that exited process and passed.
-Separate service-reboot verification used a TCP monitor. Per-daemon restart
+Separate OpenRC and systemd service-reboot checks used a TCP monitor. Per-daemon restart
 checks here do not establish persistent recovery after every possible reboot.
