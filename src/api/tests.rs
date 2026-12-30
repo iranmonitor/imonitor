@@ -1,6 +1,6 @@
 use super::*;
 
-fn request(method: &str, path: &str) -> Request {
+pub(super) fn request(method: &str, path: &str) -> Request {
     let path = format!("{PREFIX}{path}");
     Request {
         method: method.into(),
@@ -95,7 +95,7 @@ fn validates_media_type_body_and_pagination() {
     assert!(!error.message.contains("sensitive"));
 }
 
-fn fixture() -> (Arc<AppContext>, PathBuf) {
+pub(super) fn fixture() -> (Arc<AppContext>, PathBuf) {
     let dir = std::env::temp_dir().join(format!("imonitor-api-{}", random_hex(12).unwrap()));
     std::fs::create_dir(&dir).unwrap();
     let db = Database::new(dir.join("test.db"));
@@ -122,7 +122,7 @@ fn fixture() -> (Arc<AppContext>, PathBuf) {
     (context, dir)
 }
 
-fn send(context: &Arc<AppContext>, request: &Request, status: u16) -> Value {
+pub(super) fn send(context: &Arc<AppContext>, request: &Request, status: u16) -> Value {
     let response = handle(context, request);
     assert_eq!(
         response.status, status,

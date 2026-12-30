@@ -38,6 +38,14 @@
     unverified: t('Unverified', 'تأیید نشده'), disabled: t('Disabled', 'غیرفعال'), pending: t('Pending', 'در انتظار')
   };
   const stateOf = s => Object.hasOwn(states, s) ? s : 'unverified';
+  const agentLabels = {
+    online: t('Online', 'آنلاین'), unverified: t('Unverified', 'تأیید نشده'),
+    stale: t('Stale sample', 'داده قدیمی'), unauthorized: t('Access denied', 'دسترسی رد شد'),
+    invalid_config: t('Check pairing', 'بررسی اتصال عامل'), invalid_response: t('Invalid sample', 'داده نامعتبر'),
+    unavailable: t('Unavailable', 'خارج از دسترس')
+  };
+  const agentLabel = server => Object.hasOwn(agentLabels, server.agent_status)
+    ? agentLabels[server.agent_status] : agentLabels.unverified;
   const badge = s => '<span class="ov-status ov-' + stateOf(s) + '">' + states[stateOf(s)] + '</span>';
   const icons = {
     server:'M4 4h16v6H4zM4 14h16v6H4zM7 7h2m-2 10h2',
@@ -213,7 +221,8 @@
     const html = rows.slice(page * pageSize, (page + 1) * pageSize).map(item => {
       const node = '<span>' + icon('server') + '<span><b dir="auto">' + esc(item.name) + '</b><small>' +
         (item.id === 'local' ? t('This host', 'این میزبان') : '<bdi>' + esc(item.address || '—') + '</bdi>') + '</small></span></span>';
-      const summary = '<span>' + esc(item.location || '—') + '</span>' + badge(item.status) +
+      const agent = item.id === 'local' ? '' : '<small>' + t('Agent', 'عامل') + ' · ' + agentLabel(item) + '</small>';
+      const summary = '<span>' + esc(item.location || '—') + '</span><span>' + badge(item.status) + agent + '</span>' +
         '<span dir="ltr">' + ms(item.latency_ms) + '</span><small>' + stamp(item.observed_at_unix) + '</small>';
       return action('server', node + summary + icon('next'), item.id, 'ov-server ov-flat');
     }).join('');
@@ -415,21 +424,30 @@
       '<small>' + esc(c.esp_watchdog_reason) + '</small>', link('tunnels', t('Manage tunnels', 'مدیریت تونل‌ها')));
   }
 
-  function inspectServer(s) {
+  function serverDetails(s) {
     const local = s.id === 'local';
-    const freshness = stat(t('Health', 'سلامت'), badge(s.status)) + stat(t('Agent', 'عامل'), esc(s.agent_status)) +
+    const freshness = stat(t('Health', 'سلامت'), badge(s.status)) + stat(t('Agent', 'عامل'), agentLabel(s)) +
       stat(t('Observed', 'زمان بررسی'), stamp(s.observed_at_unix)) + stat(t('Latency', 'تأخیر'), ms(s.latency_ms));
-    const configuration = local ?
-      stat('CPU', percent(live.system?.cpu_percent)) + stat('RAM', percent(live.system?.ram_percent)) +
-      stat(t('Disk', 'دیسک'), percent(live.system?.disk_percent)) + stat(t('Swap', 'حافظه مجازی'), percent(live.system?.swap_percent)) :
+    const configuration = local ? '' :
       stat(t('Address', 'آدرس'), esc(s.address)) + stat(t('Location', 'مکان'), esc(s.location || '—')) +
       stat(t('Monitor', 'مانیتور'), esc(s.monitor_id || '—')) + stat(t('Port', 'پورت'), esc(s.port || '—'));
-    const info = local ? '' : '<small>' + t('Health comes from the saved monitor. Remote CPU and memory require an agent.',
-      'وضعیت از مانیتور ذخیره‌شده است. آمار منابع راه دور به عامل نیاز دارد.') + '</small>';
+    const system = local ? live.system : s.agent_status === 'online' ? s.system : null;
+    const resources = system ? stat(t('Agent sample', 'نمونه عامل'), stamp(system.observed_at_unix)) +
+      stat('CPU', percent(system.cpu_percent)) + stat('RAM', percent(system.ram_percent)) +
+      stat(t('Disk', 'دیسک'), percent(system.disk_percent)) + stat(t('Inbound', 'ورودی'), rate(system.rx_bps)) +
+      stat(t('Outbound', 'خروجی'), rate(system.tx_bps)) +
+      (local ? stat(t('Swap', 'حافظه مجازی'), percent(system.swap_percent)) : '') : '';
+    const info = local || system ? '' : '<small>' + t('Health comes from the saved monitor. For remote readings, check the agent pairing, TLS certificate and token on the host.',
+      'سلامت از مانیتور ذخیره‌شده است. برای آمار راه دور، اتصال عامل، گواهی TLS و توکن را روی میزبان بررسی کنید.') + '</small>';
+    return '<dl class="ov-facts">' + freshness + configuration + resources + '</dl>' + info;
+  }
+
+  function inspectServer(s) {
+    const local = s.id === 'local';
     const controls = local ? link('server-health', t('Host details', 'جزئیات میزبان')) :
       action('probe', t('Test connectivity', 'آزمایش اتصال'), s.id) + action('edit', t('Edit', 'ویرایش'), s.id) +
       action('remove', t('Remove', 'حذف'), s.id, 'ghost--danger');
-    inspect(s.name, '<dl class="ov-facts">' + freshness + configuration + '</dl>' + info, controls);
+    inspect(s.name, '<div id="ov-server-details" data-id="' + esc(s.id) + '">' + serverDetails(s) + '</div>', controls);
   }
 
   function editServer(server) {
@@ -554,6 +572,14 @@
       live = snapshot;
       lastRead = Date.now();
       drawLive();
+      const details = $('#ov-server-details');
+      if (dialog.open && details) {
+        const inspected = live.servers.find(s => s.id === details.dataset.id);
+        if (inspected) {
+          $('#ov-title').textContent = inspected.name;
+          details.innerHTML = serverDetails(inspected);
+        } else dialog.close();
+      }
       grid.querySelectorAll(':scope > .welcome-card, :scope > .workspace-summary').forEach(n => n.hidden = true);
       registerButton.disabled = false;
       error.hidden = true;
@@ -586,8 +612,15 @@
   getHistory();
   drawChart();
   const subscriptions = [];
+  let agentRefresh;
   if (window.iMonitorLive) {
     subscriptions.push(window.iMonitorLive.subscribe('checks', onChecks));
+    subscriptions.push(window.iMonitorLive.subscribe('agents', () => {
+      clearTimeout(agentRefresh);
+      agentRefresh = setTimeout(() => {
+        if (!document.hidden) refresh();
+      }, 500);
+    }));
     subscriptions.push(window.iMonitorLive.subscribe('system', sample => {
       if (!live || !sample || sample.observed_at_unix <= (live.system?.observed_at_unix || 0)) return;
       live.system = sample;
@@ -604,6 +637,7 @@
   window.addEventListener('pagehide', event => {
     if (event.persisted) return;
     clearInterval(timer);
+    clearTimeout(agentRefresh);
     subscriptions.forEach(unsubscribe => unsubscribe?.());
   });
 })();

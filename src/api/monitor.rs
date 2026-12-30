@@ -19,6 +19,22 @@ use std::net::{IpAddr, SocketAddr, TcpStream};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+#[cfg(target_os = "linux")]
+#[path = "telemetry.rs"]
+mod telemetry;
+
+pub(in crate::app) fn start_telemetry(_context: &Arc<AppContext>) {
+    #[cfg(target_os = "linux")]
+    telemetry::start(_context);
+}
+
+fn agent_evidence(_entry: &Value, _bound: bool) -> (&'static str, Option<Value>) {
+    #[cfg(target_os = "linux")]
+    return telemetry::read(_entry, _bound);
+    #[cfg(not(target_os = "linux"))]
+    ("unverified", None)
+}
+
 pub(super) const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS api_servers(
     id TEXT PRIMARY KEY,
@@ -41,7 +57,7 @@ pub(super) const ROUTES: &[Route] = &[
         .example(r#"{"location":"Amsterdam"}"#),
     Route::new("DELETE", "/servers/{id}", "servers:write", "Servers", "Remove registration without deleting the monitor"),
     Route::new("GET", "/servers/{id}/health", "servers:read", "Servers", "Read observed availability and latency"),
-    Route::new("GET", "/servers/{id}/resources", "servers:read", "Servers", "Read local agent CPU, memory, disk and bandwidth"),
+    Route::new("GET", "/servers/{id}/resources", "servers:read", "Servers", "Read fresh agent CPU, memory, disk and bandwidth"),
     Route::new("GET", "/servers/{id}/agent", "servers:read", "Servers", "Inspect agent status independently of peer health"),
     Route::new("GET", "/servers/{id}/statistics", "servers:read", "Servers", "Summarize observed samples for the date range"),
     Route::new("GET", "/servers/{id}/history", "servers:read", "Servers", "Read time-bucketed server samples"),
@@ -185,7 +201,9 @@ fn save_server(context: &Arc<AppContext>, id: Option<&str>, body: &Value) -> Api
                 "Monitor changed. Explicitly submit monitor_id to confirm rebinding.",
             ));
         }
-        db::unix_now()
+        // Multiple explicit rebindings can occur within one second. Ensure
+        // a previous root authorization never carries over to a new binding.
+        db::unix_now().max(previous["bound_at_unix"].as_u64().unwrap_or(0).saturating_add(1))
     };
     let id_sql = sql_quote(previous["id"].as_str().ok_or_else(missing)?);
     let address = sql_quote(&endpoint.address.to_string());
@@ -257,10 +275,11 @@ fn connectivity(db: &Database, id: &str, body: &Value) -> ApiResult {
             }
         }
     };
+    let status_agent = agent_evidence(&entry, true).0;
     Ok((
         200,
         json!({"id":id,"status":status,"latency_ms":latency,"method":method,
-        "observed_at_unix":db::unix_now(),"agent_status":"unverified"}),
+        "observed_at_unix":db::unix_now(),"agent_status":status_agent}),
     ))
 }
 
@@ -549,10 +568,13 @@ fn live_data(db: &Database, include_servers: bool, topology: bool) -> Result<Liv
                 .and_then(|id| eligible.get(id))
                 .filter(|(row, ep, _)| matches_binding(&entry, row, ep))
                 .map(|(_, _, idx)| &checks[*idx]);
+            let (status, sample) = agent_evidence(&entry, check.is_some_and(|item| item["enabled"] == true));
             if let Some(object) = entry.as_object_mut() {
                 object.remove("monitor_row");
             }
-            entry["agent_status"] = json!("unverified");
+            entry["agent_status"] = json!(status);
+            entry["agent_observed_at_unix"] = sample.as_ref().map(|s| s["observed_at_unix"].clone()).unwrap_or(Value::Null);
+            entry["system"] = sample.unwrap_or(Value::Null);
             entry["status"] = check
                 .map(|item| item["status"].clone())
                 .unwrap_or_else(|| json!("unverified"));
@@ -907,21 +929,28 @@ pub(super) fn handle(
         ("POST", "/servers/{id}/connectivity") => connectivity(db, id, body),
         ("GET", "/servers/{id}/agent") => {
             if id != "local" {
-                get_server(db, id)?;
+                let entry = get_server(db, id)?;
+                let (status, sample) = agent_evidence(&entry, bound_monitor(db, &entry).is_ok());
+                return Ok((200, json!({"id":id,"agent_status":status,"version":null,
+                    "observed_at_unix": sample.map(|s| s["observed_at_unix"].clone())})));
             }
             Ok((
                 200,
-                json!({"id":id,"agent_status":if id=="local"{"online"}else{"unverified"},
-                "version":(id=="local").then_some(IMONITOR_RELEASE_VERSION)}),
+                json!({"id":id,"agent_status":"online","version":IMONITOR_RELEASE_VERSION}),
             ))
         }
         ("GET", "/servers/{id}/resources") => {
             if id != "local" {
-                get_server(db, id)?;
+                let entry = get_server(db, id)?;
+                let (status, sample) = agent_evidence(&entry, bound_monitor(db, &entry).is_ok());
+                if let Some(sample) = sample {
+                    return Ok((200, json!({"id":id,"agent_status":status,"system":sample,
+                        "rate_unit":"bytes/s","network":null,"uptime_secs":null})));
+                }
                 return Err(ApiError::new(
                     409,
                     "agent_unavailable",
-                    "No remote telemetry agent is paired. Use the server health endpoint.",
+                    "No fresh verified sample. Inspect the server agent status and root pairing settings.",
                 ));
             }
             let sample = db.recent_system_samples(1)?.pop();
@@ -1137,6 +1166,65 @@ mod tests {
         assert_eq!(rows[1]["affected"], json!(["a", "b"]));
         assert_eq!(rows[1]["ended_at_unix"], 23);
         assert_eq!(rows[1]["status"], "down");
+    }
+
+    #[test]
+    fn registered_server_and_private_monitor_follow_scoped_dispatch() {
+        use crate::app::api::tests::{fixture, request, send};
+        let (context, dir) = fixture();
+        let db = &context.db;
+        db.ensure_admin_user("operator", "disabled-for-test")
+            .unwrap();
+        let user = db.first_admin_user().unwrap().unwrap();
+        let session = random_hex(24).unwrap();
+        db.create_session(user.id, &session, db::unix_now() + 600)
+            .unwrap();
+        db.upsert_check(&monitor()).unwrap();
+        let call = |method: &str, path: &str, body: Value, status: u16| {
+            let mut req = request(method, path);
+            req.cookies
+                .insert("im_admin_session".into(), session.clone());
+            req.headers.insert("X-iMonitor-Request".into(), "1".into());
+            if !body.is_null() {
+                req.body = body.to_string().into_bytes();
+            }
+            send(&context, &req, status)
+        };
+        let registration = json!({"name":"Operator's edge","monitor_id":"edge","location":"Test"});
+        let saved = call("POST", "/servers", registration.clone(), 201);
+        call("POST", "/servers", registration, 409);
+        let path = format!("/servers/{}", saved["id"].as_str().unwrap());
+        assert_eq!(
+            call("GET", &path, Value::Null, 200)["agent_status"],
+            "unverified"
+        );
+        call("PATCH", &path, json!({"location":"Lab"}), 200);
+        assert_eq!(call("GET", &path, Value::Null, 200)["location"], "Lab");
+        call(
+            "POST",
+            "/monitors",
+            json!({"server_id":saved["id"],"id":"private-copy",
+            "label":"Private","interval_secs":45}),
+            201,
+        );
+        let row = db.get_check("private-copy").unwrap().unwrap();
+        assert!(!row.public_visible);
+        call(
+            "PATCH",
+            "/monitors/private-copy",
+            json!({"interval_secs":9}),
+            422,
+        );
+        call("DELETE", "/monitors/edge", Value::Null, 409);
+        let mut edge = monitor();
+        edge.check_json = edge.check_json.replace("192.0.2.7", "192.0.2.8");
+        db.upsert_check(&edge).unwrap();
+        assert_eq!(call("GET", &path, Value::Null, 200)["status"], "unverified");
+        call("POST", &format!("{path}/connectivity"), json!({}), 409);
+        call("DELETE", &path, Value::Null, 200);
+        assert!(db.get_check("edge").unwrap().is_some());
+        call("DELETE", "/monitors/private-copy", Value::Null, 200);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

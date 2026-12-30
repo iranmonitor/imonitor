@@ -66,7 +66,7 @@ Panel Settings includes a sample Nginx configuration for TLS termination. Forwar
 | Workspace or feature | What it provides | How to use it |
 | --- | --- | --- |
 | **Overview** | Current check and tunnel states, host resource history, incident summaries and topology | Choose a time range and inspect an affected resource. Unavailable measurements stay unknown. |
-| **Servers** | Local node and enrolled remote endpoints | Register an enabled ICMP or TCP monitor with a literal IP. A remote monitor can show reachability but cannot report remote CPU or memory. |
+| **Servers** | Local node and enrolled remote endpoints | Register an enabled ICMP or TCP monitor with a literal IP. Pair [remote telemetry](docs/remote-telemetry.md) separately for CPU, memory, disk and traffic. |
 | **Monitoring** | Service checks with individual intervals, timeouts, address-family selection and public visibility | Add a monitor, choose its check type and expected result, then save. |
 | **Monitor Folders** | Group related checks by project, location or service | Create folders and assign monitors for a clearer panel and status page. |
 | **Public status page** | Share selected services and their recent status/latency history | Mark only the intended checks public. Customize the title, subtitle and branding in Panel Settings. |

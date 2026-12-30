@@ -1,3 +1,8 @@
+#[path = "api.rs"]
+mod api;
+#[path = "realtime.rs"]
+mod realtime;
+
 use crate::app_types::{
     build_public_views, summarize_results, AdminDashboardData, AdminMonitorAnalyticsPayload,
     AdminMonitorAnalyticsSummary, AdminMonitorHistoryPoint, AdminSection, AppSettings,
@@ -55,24 +60,9 @@ const CHECK_HOST_NODES_URL: &str = "https://check-host.net/nodes/hosts";
 const CHECK_HOST_PING_URL: &str = "https://check-host.net/check-ping";
 const CHECK_HOST_RESULT_URL: &str = "https://check-host.net/check-result/";
 const IMONITOR_ASCII_ART: &str = r#"
-================================================================================
-                                ≠≈∞∞∞≈                                      
-                        ∞≈≈≈≈∞≈=÷÷÷÷÷=≠≈√√∞∞∞   π  √                        
-                  ≈≈≈≈≈≠=÷÷÷=≠≈≈≈≈∞∞∞∞∞∞≈≠==≠≈√≈∞ -∞√π∞√√√                  
-              ≠≠==××==≈≠≈≠≈∞              ≈≈∞≈≠÷=≠=  ≈≠==≠≈√√√              
-           ≈≠=÷×÷=≠≠≈                         √≈≠÷÷≠≈  ≈√≈≠÷÷≠≈√=           
-       =≠≠=÷×÷=≠≠-    =≠≈∞√        π≈∞∞∞≈∞∞√    ∞≠=÷≠=    π√≈≠==≠∞√√        
-     ==÷××÷==≠      ≈≠÷÷÷≠         ∞=÷×÷÷÷÷=≈√    ≈÷÷÷≈      ∞∞∞≈≠÷≠∞∞√     
-   ≠=÷×××=≠         ≠×××=   ≠≈≈≠≠≠  -÷×÷÷×÷÷÷=∞   ≠÷÷÷=√         √≠÷÷÷≠∞÷   
- ≈≠÷××-×-          ÷=×××=   ≠×××÷=≠≠÷×÷×××÷××÷∞   ≈÷÷÷÷≈          ÷=÷÷÷=∞   
-   =÷÷××÷==         =×××=   ≈=÷××××××÷××÷××÷÷=∞   ≠÷÷÷=∞        ≠≈≠÷÷=≈∞√   
-     ===÷×÷÷=≠      ≠÷××÷=    ≠=÷××××××××××÷≠≠    ≠÷=≈∞      √∞≈≠=÷≠∞∞      
-        ==÷÷×÷÷==÷   ÷÷÷×÷=     ≠≠≠≠≠≠≠≈≠≈≠≈    π∞∞≈∞     ∞∞≈=÷÷=≈∞≈        
-           ≠==÷××÷===  =÷×÷=≠                         √∞≈≠=÷÷=≠∞∞           
-              ÷==÷÷×÷÷× -÷÷×÷=≠==÷             ≠==≈≈≈≠=÷÷=≠≈≈               
-                  ====≠≠÷  ×≠≠=÷÷÷=≠≠≠≠≠≈≠≠≠≈≠÷÷÷×÷=≠≈≈≈≠≠                  
-                        =≠≠    ≠≠=≠≠=÷÷×××÷=≠≈≠≠≠≠≠                         
-================================================================================
+    o\   /o
+    | \ / |    iMonitor
+    o  o  o    Infrastructure monitoring
 "#;
 
 pub fn entry() -> Result<(), String> {
@@ -93,7 +83,10 @@ pub fn entry() -> Result<(), String> {
     }
 }
 
+include!("schedule.rs");
+
 struct AppContext {
+    pending: CheckQueue,
     db: Database,
     state_file: PathBuf,
     branding_dir: PathBuf,
@@ -174,7 +167,16 @@ fn parse_args(arguments: Vec<String>) -> Result<AppCommand, String> {
                 index += 1;
                 app_args.username = required_arg(&args, index, "--username")?;
             }
-            "--password" => {
+            "--password-stdin" if command == "init" && app_args.password.is_none() => {
+                let mut input = String::new();
+                io::stdin().read_line(&mut input).map_err(|_| "Failed to read bootstrap password")?;
+                let password = input.trim_end_matches(['\r', '\n']);
+                if password.is_empty() || password.len() > 4096 {
+                    return Err("Invalid bootstrap password length".into());
+                }
+                app_args.password = Some(password.to_owned());
+            }
+            "--password" if app_args.password.is_none() => {
                 index += 1;
                 app_args.password = Some(required_arg(&args, index, "--password")?);
             }
@@ -211,7 +213,7 @@ fn default_app_args() -> AppArgs {
     AppArgs {
         db_path: format!("{data_dir}/iranmonitor.db"),
         data_dir,
-        listen_addr: "0.0.0.0:6060".to_string(),
+        listen_addr: "127.0.0.1:6060".to_string(),
         username: "admin".to_string(),
         password: None,
     }
@@ -289,10 +291,10 @@ iMonitor V{release}
 Usage:
   iranmonitor_node
   iranmonitor_node manage [--db PATH] [--data-dir PATH]
-  iranmonitor_node init [--db PATH] [--data-dir PATH] [--listen 0.0.0.0:6060] [--username admin] [--password secret]
-  iranmonitor_node serve [--db PATH] [--data-dir PATH] [--listen 0.0.0.0:6060]
+  iranmonitor_node init [--db PATH] [--data-dir PATH] [--listen 127.0.0.1:6060] [--username admin] [--password-stdin]
+  iranmonitor_node serve [--db PATH] [--data-dir PATH] [--listen 127.0.0.1:6060]
   iranmonitor_node sample-check [kind]
-  iranmonitor_node speedtest-server --bind TUNNEL_IP:5201 --token SHARED_TOKEN
+  iranmonitor_node speedtest-server --bind TUNNEL_IP:5201 --peer PEER_IP --token-file PATH [--lifetime SECONDS]
 
 Behavior:
   - Running `imonitor` with no command opens the local CLI management panel
@@ -739,6 +741,7 @@ fn init_instance(args: AppArgs) -> Result<(), String> {
     ensure_source_ip_engine_key(&args.data_dir)?;
     let db = Database::new(&args.db_path);
     db.init()?;
+    api::init(&db)?;
 
     let mut settings = db.load_settings()?;
     settings.bind_addr = args.listen_addr.clone();
@@ -746,6 +749,7 @@ fn init_instance(args: AppArgs) -> Result<(), String> {
     settings.admin_base_url = format!("http://127.0.0.1:{}/admin", extract_port(&args.listen_addr));
     db.save_settings(&settings)?;
 
+    let generated_password = args.password.is_none();
     let password = match args.password {
         Some(password) => password,
         None => random_hex(10)?,
@@ -764,7 +768,7 @@ fn init_instance(args: AppArgs) -> Result<(), String> {
             "data_dir": args.data_dir,
             "listen_addr": args.listen_addr,
             "username": args.username,
-            "password": password,
+            "password": (created && generated_password).then_some(password),
             "admin_user_created": created
         }))
         .map_err(|error| format!("failed to render init output: {error}"))?
@@ -780,6 +784,7 @@ fn serve_instance(args: AppArgs) -> Result<(), String> {
     ensure_dir(branding_dir.to_string_lossy().as_ref())?;
     let db = Database::new(&args.db_path);
     db.init()?;
+    api::init(&db)?;
 
     let mut settings = db.load_settings()?;
     if settings.bind_addr.trim().is_empty() {
@@ -788,9 +793,13 @@ fn serve_instance(args: AppArgs) -> Result<(), String> {
     }
 
     let state_file = Path::new(&args.data_dir).join("monitor_state.json");
-    let monitor_state = load_persisted_state(&state_file)?;
+    let mut monitor_state = load_persisted_state(&state_file)?;
+    // A restart loses userspace helpers and can follow a host network reload.
+    // Do not reuse any pre-reboot liveness decision at startup.
+    monitor_state.last_check_run_unix.clear();
 
     let context = Arc::new(AppContext {
+        pending: CheckQueue::default(),
         db,
         state_file,
         branding_dir,
@@ -816,8 +825,9 @@ fn serve_instance(args: AppArgs) -> Result<(), String> {
     }
     let _ = sync_port_forward_rules_from_db(&context);
 
+    api::monitor::start_telemetry(&context);
     let monitor_context = Arc::clone(&context);
-    thread::spawn(move || loop {
+    let monitor = thread::spawn(move || while !http::stopping() {
         let cycle_started = Instant::now();
         let interval = match run_monitor_cycle(&monitor_context) {
             Ok(interval) => interval,
@@ -829,11 +839,11 @@ fn serve_instance(args: AppArgs) -> Result<(), String> {
         let target_interval = interval.max(10);
         let elapsed = cycle_started.elapsed().as_secs();
         let sleep_secs = target_interval.saturating_sub(elapsed).max(1);
-        thread::sleep(Duration::from_secs(sleep_secs));
+        monitor_context.pending.wait(Duration::from_secs(sleep_secs));
     });
 
     let backup_context = Arc::clone(&context);
-    thread::spawn(move || loop {
+    thread::spawn(move || while !http::stopping() {
         if let Err(error) = run_backup_scheduler_cycle(&backup_context) {
             eprintln!("backup scheduler error: {error}");
         }
@@ -842,10 +852,22 @@ fn serve_instance(args: AppArgs) -> Result<(), String> {
 
     let handler_context = Arc::clone(&context);
     let handler = Arc::new(move |request: Request| handle_request(&handler_context, request));
-    http::serve(&settings.bind_addr, handler)
+    let result = http::serve(&settings.bind_addr, handler, realtime::handler(context.clone()));
+    context.pending.wake.notify_all();
+    // Bound shutdown even if a third-party probe is wedged.
+    let drain = Instant::now() + Duration::from_secs(5);
+    while !monitor.is_finished() && Instant::now() < drain {
+        thread::sleep(Duration::from_millis(50));
+    }
+    let _ = crate::speedtest::sync_servers(Vec::new());
+    runner::sync_tunnel_runtimes(&[]);
+    result
 }
 
 fn handle_request(context: &Arc<AppContext>, request: Request) -> Response {
+    if request.path == "/api/v1" || request.path.starts_with("/api/v1/") {
+        return api::handle(context, &request);
+    }
     let settings = match context.db.load_settings() {
         Ok(settings) => settings,
         Err(error) => {
@@ -889,6 +911,11 @@ fn handle_request(context: &Arc<AppContext>, request: Request) -> Response {
             ),
             Err(error) => Response::json(500, &json!({ "error": error })),
         },
+        ("GET", "/assets/imonitor-wordmark-light.svg") => bundled_svg_response(include_bytes!("ui/brand/imonitor-wordmark-light.svg")),
+        ("GET", "/favicon.ico") => bundled_icon(include_bytes!("ui/brand/favicon.ico"), "image/x-icon"),
+        ("GET", "/assets/apple-touch-icon.png") => bundled_icon(include_bytes!("ui/brand/apple-touch-icon.png"), "image/png"),
+        ("GET", "/assets/icon-192.png") => bundled_icon(include_bytes!("ui/brand/icon-192.png"), "image/png"),
+        ("GET", "/assets/icon-512.png") => bundled_icon(include_bytes!("ui/brand/icon-512.png"), "image/png"),
         ("GET", "/assets/imonitor-mark.svg") => bundled_svg_response(include_bytes!("ui/brand/imonitor-mark.svg")),
         ("GET", "/assets/imonitor-wordmark.svg") => bundled_svg_response(include_bytes!("ui/brand/imonitor-wordmark.svg")),
         ("GET", "/assets/fonts/ibm-plex-sans.ttf") => bundled_font_response(include_bytes!("ui/fonts/ibm-plex-sans.ttf")),
@@ -916,9 +943,9 @@ fn handle_request(context: &Arc<AppContext>, request: Request) -> Response {
             Response::json(200, &crate::ads::payload(placement, lang))
                 .with_header("Cache-Control", "private, max-age=30")
         }
-        ("GET", "/admin/tunnels") | ("GET", "/admin/guide") => {
+        ("GET", "/admin/api") | ("GET", "/admin/tunnels") | ("GET", "/admin/guide") => {
             if authenticated_user_id(context, &request).is_some() {
-                let section = if request.path == "/admin/tunnels" {
+                let section = if request.path == "/admin/api" { AdminSection::Api } else if request.path == "/admin/tunnels" {
                     AdminSection::Tunnels
                 } else { AdminSection::Guide };
                 render_admin_dashboard_response(context, &settings, lang, request.query_value("flash"), section)
@@ -1111,6 +1138,13 @@ fn handle_request(context: &Arc<AppContext>, request: Request) -> Response {
         ("GET", "/admin/monitors/export.xlsx") => {
             if let Some(_user_id) = authenticated_user_id(context, &request) {
                 handle_admin_monitor_export(context, request, "xlsx")
+            } else {
+                unauthorized_response(&settings, lang)
+            }
+        }
+        ("GET", "/admin/live/checks") => {
+            if authenticated_user_id(context, &request).is_some() {
+                realtime::checks()
             } else {
                 unauthorized_response(&settings, lang)
             }
@@ -1475,6 +1509,11 @@ fn handle_admin_login(
     request: Request,
     lang: UiLanguage,
 ) -> Response {
+    let _permit = match api::admit_login(&request) {
+        Ok(permit) => permit,
+        Err(_) => return Response::text(429, "Login busy. Try again in one minute.".into())
+            .with_header("Retry-After", "60"),
+    };
     let username = request.form_value("username").trim();
     let password = request.form_value("password");
     match context.db.get_admin_user_hash(username) {
@@ -1608,29 +1647,7 @@ fn handle_admin_monitor_history_json(context: &Arc<AppContext>, request: Request
     }
 }
 
-fn handle_admin_tunnel_diagnostics_json(context: &Arc<AppContext>, request: Request) -> Response {
-    let payload = if !request.query_value("job_id").trim().is_empty() {
-        build_tunnel_diagnostics_live_from_request(context, &request)
-            .map(|payload| serde_json::to_value(payload).unwrap_or_else(|_| json!({})))
-    } else {
-        build_tunnel_diagnostics_from_request(context, &request)
-            .map(|payload| serde_json::to_value(payload).unwrap_or_else(|_| json!({})))
-    };
-    match payload {
-        Ok(payload) => Response::json(200, &payload),
-        Err(error) => Response::json(400, &json!({ "error": error })),
-    }
-}
-
-fn handle_admin_tunnel_diagnostics_start(context: &Arc<AppContext>, request: Request) -> Response {
-    match start_tunnel_diagnostics_from_request(context, &request) {
-        Ok(payload) => Response::json(
-            200,
-            &serde_json::to_value(payload).unwrap_or_else(|_| json!({})),
-        ),
-        Err(error) => Response::json(400, &json!({ "error": error })),
-    }
-}
+include!("speed_jobs.rs");
 
 fn handle_admin_monitor_export(
     context: &Arc<AppContext>,
@@ -1690,287 +1707,6 @@ fn build_monitor_analytics_from_request(
     }
 
     build_monitor_analytics(context, check_id, from_unix, to_unix)
-}
-
-const TUNNEL_DIAGNOSTICS_SECONDS: u64 = 10;
-const TUNNEL_DIAGNOSTICS_PARALLEL: usize = 4;
-const TUNNEL_DIAGNOSTICS_PING_COUNT: u32 = 4;
-const TUNNEL_DIAGNOSTICS_JOB_TTL_SECONDS: u64 = 900;
-
-fn build_tunnel_diagnostics_from_request(
-    context: &Arc<AppContext>,
-    request: &Request,
-) -> Result<AdminTunnelDiagnosticsPayload, String> {
-    let check_id = request.query_value("check_id").trim();
-    if check_id.is_empty() {
-        return Err("check_id is required".to_string());
-    }
-    build_tunnel_diagnostics(context, check_id)
-}
-
-fn build_tunnel_diagnostics_live_from_request(
-    context: &Arc<AppContext>,
-    request: &Request,
-) -> Result<AdminTunnelDiagnosticsLivePayload, String> {
-    let job_id = request.query_value("job_id").trim();
-    if job_id.is_empty() {
-        return Err("job_id is required".to_string());
-    }
-    get_tunnel_diagnostics_job(context, job_id)
-}
-
-fn start_tunnel_diagnostics_from_request(
-    context: &Arc<AppContext>,
-    request: &Request,
-) -> Result<AdminTunnelDiagnosticsLivePayload, String> {
-    let check_id = request
-        .form_value("check_id")
-        .trim()
-        .to_string();
-    if check_id.is_empty() {
-        return Err("check_id is required".to_string());
-    }
-    start_tunnel_diagnostics_job(context, &check_id)
-}
-
-fn build_tunnel_diagnostics(
-    context: &Arc<AppContext>,
-    check_id: &str,
-) -> Result<AdminTunnelDiagnosticsPayload, String> {
-    let (row, tunnel) = load_tunnel_monitor(context, check_id)?;
-
-    let _ = ensure_local_speedtest_servers(context);
-    let bind_ip = resolve_tunnel_bind_ip(&tunnel);
-    let ping = run_tunnel_ping_average(&tunnel);
-    let upload = run_tunnel_speed_transfer(&tunnel, bind_ip.as_deref(), false);
-    let download = run_tunnel_speed_transfer(&tunnel, bind_ip.as_deref(), true);
-
-    Ok(AdminTunnelDiagnosticsPayload {
-        check_id: row.check_id.clone(),
-        label: row.label.clone(),
-        interface: tunnel.interface.clone().or(tunnel.source_interface.clone()),
-        inner_probe: tunnel.inner_probe.clone(),
-        bind_ip,
-        iperf_port: tunnel.speedtest_port,
-        ping,
-        upload,
-        download,
-    })
-}
-
-fn load_tunnel_monitor(
-    context: &Arc<AppContext>,
-    check_id: &str,
-) -> Result<(MonitorCheckRow, TunnelCheck), String> {
-    let checks = context.db.list_checks()?;
-    let row = checks
-        .into_iter()
-        .find(|row| row.check_id == check_id)
-        .ok_or_else(|| format!("monitor {check_id} was not found"))?;
-    let definition = serde_json::from_str::<CheckDefinition>(&row.check_json)
-        .map_err(|error| format!("failed to parse tunnel monitor definition: {error}"))?;
-    let tunnel = match definition {
-        CheckDefinition::Tunnel(check) => check,
-        _ => return Err("speed diagnostics are only available for tunnel monitors".to_string()),
-    };
-    Ok((row, tunnel))
-}
-
-fn start_tunnel_diagnostics_job(
-    context: &Arc<AppContext>,
-    check_id: &str,
-) -> Result<AdminTunnelDiagnosticsLivePayload, String> {
-    let job_id = format!(
-        "diag-{}-{}",
-        slugify_check_id("", check_id),
-        random_hex(4)?
-    );
-    let payload = initial_tunnel_diagnostics_job_payload(&job_id, check_id);
-    store_tunnel_diagnostics_job(context, payload.clone())?;
-    spawn_tunnel_diagnostics_job(Arc::clone(context), job_id, check_id.to_string());
-    Ok(payload)
-}
-
-fn initial_tunnel_diagnostics_job_payload(
-    job_id: &str,
-    check_id: &str,
-) -> AdminTunnelDiagnosticsLivePayload {
-    AdminTunnelDiagnosticsLivePayload {
-        job_id: job_id.to_string(),
-        check_id: check_id.to_string(),
-        label: check_id.to_string(),
-        interface: None,
-        inner_probe: None,
-        bind_ip: None,
-        iperf_port: crate::speedtest::DEFAULT_PORT,
-        status: "running".to_string(),
-        elapsed_seconds: 0,
-        total_seconds: TUNNEL_DIAGNOSTICS_SECONDS * 2,
-        started_at_unix: db::unix_now(),
-        finished_at_unix: None,
-        ping: AdminTunnelPingProgress {
-            phase: "pending".to_string(),
-            avg_latency_ms: None,
-            min_latency_ms: None,
-            max_latency_ms: None,
-            packet_loss_percent: None,
-            sample_count: TUNNEL_DIAGNOSTICS_PING_COUNT,
-            completed_samples: 0,
-            raw_output: String::new(),
-            error: None,
-        },
-        upload: AdminTunnelIperfProgress {
-            phase: "pending".to_string(),
-            current_mbps: None,
-            avg_mbps: None,
-            peak_mbps: None,
-            bytes: None,
-            retransmits: None,
-            completed_seconds: 0,
-            total_seconds: TUNNEL_DIAGNOSTICS_SECONDS,
-            raw_output: String::new(),
-            error: None,
-        },
-        download: AdminTunnelIperfProgress {
-            phase: "pending".to_string(),
-            current_mbps: None,
-            avg_mbps: None,
-            peak_mbps: None,
-            bytes: None,
-            retransmits: None,
-            completed_seconds: 0,
-            total_seconds: TUNNEL_DIAGNOSTICS_SECONDS,
-            raw_output: String::new(),
-            error: None,
-        },
-    }
-}
-
-fn store_tunnel_diagnostics_job(
-    context: &Arc<AppContext>,
-    payload: AdminTunnelDiagnosticsLivePayload,
-) -> Result<(), String> {
-    let mut jobs = context
-        .tunnel_diagnostics_jobs
-        .lock()
-        .map_err(|_| "tunnel diagnostics lock poisoned".to_string())?;
-    cleanup_tunnel_diagnostics_jobs(&mut jobs);
-    if jobs.values().any(|job| job.status == "running") {
-        return Err("A tunnel speed test is already running. Wait for it to finish before starting another.".to_string());
-    }
-    jobs.insert(payload.job_id.clone(), payload);
-    Ok(())
-}
-
-fn get_tunnel_diagnostics_job(
-    context: &Arc<AppContext>,
-    job_id: &str,
-) -> Result<AdminTunnelDiagnosticsLivePayload, String> {
-    let mut jobs = context
-        .tunnel_diagnostics_jobs
-        .lock()
-        .map_err(|_| "tunnel diagnostics lock poisoned".to_string())?;
-    cleanup_tunnel_diagnostics_jobs(&mut jobs);
-    jobs
-        .get(job_id)
-        .cloned()
-        .ok_or_else(|| format!("diagnostics job {job_id} was not found"))
-}
-
-fn update_tunnel_diagnostics_job(
-    context: &Arc<AppContext>,
-    job_id: &str,
-    apply: impl FnOnce(&mut AdminTunnelDiagnosticsLivePayload),
-) -> Result<(), String> {
-    let mut jobs = context
-        .tunnel_diagnostics_jobs
-        .lock()
-        .map_err(|_| "tunnel diagnostics lock poisoned".to_string())?;
-    if let Some(job) = jobs.get_mut(job_id) {
-        apply(job);
-        Ok(())
-    } else {
-        Err(format!("diagnostics job {job_id} was not found"))
-    }
-}
-
-fn cleanup_tunnel_diagnostics_jobs(
-    jobs: &mut BTreeMap<String, AdminTunnelDiagnosticsLivePayload>,
-) {
-    let now = db::unix_now();
-    jobs.retain(|_, job| {
-        now.saturating_sub(job.started_at_unix) <= TUNNEL_DIAGNOSTICS_JOB_TTL_SECONDS
-    });
-    while jobs.len() > 32 {
-        let Some(oldest_key) = jobs
-            .iter()
-            .min_by_key(|(_, job)| job.started_at_unix)
-            .map(|(key, _)| key.clone())
-        else {
-            break;
-        };
-        jobs.remove(&oldest_key);
-    }
-}
-
-fn spawn_tunnel_diagnostics_job(
-    context: Arc<AppContext>,
-    job_id: String,
-    check_id: String,
-) {
-    thread::spawn(move || {
-        let (row, tunnel) = match load_tunnel_monitor(&context, &check_id) {
-            Ok(parts) => parts,
-            Err(error) => {
-                let _ = update_tunnel_diagnostics_job(&context, &job_id, |job| {
-                    job.status = "failed".to_string();
-                    job.finished_at_unix = Some(db::unix_now());
-                    job.ping.phase = "error".to_string();
-                    job.ping.error = Some(error.clone());
-                    job.upload.phase = "error".to_string();
-                    job.upload.error = Some(error.clone());
-                    job.download.phase = "error".to_string();
-                    job.download.error = Some(error.clone());
-                });
-                return;
-            }
-        };
-        let bind_ip = resolve_tunnel_bind_ip(&tunnel);
-        let _ = update_tunnel_diagnostics_job(&context, &job_id, |job| {
-            job.label = row.label.clone();
-            job.check_id = row.check_id.clone();
-            job.interface = tunnel.interface.clone().or(tunnel.source_interface.clone());
-            job.inner_probe = tunnel.inner_probe.clone();
-            job.bind_ip = bind_ip.clone();
-            job.iperf_port = tunnel.speedtest_port;
-        });
-
-        let ping_context = Arc::clone(&context);
-        let ping_job_id = job_id.clone();
-        let ping_tunnel = tunnel.clone();
-        let ping_handle = thread::spawn(move || {
-            run_tunnel_ping_live_worker(&ping_context, &ping_job_id, &ping_tunnel)
-        });
-
-        // Upload and download run sequentially so each measures available capacity.
-        // A peer listener may already be running independently; local listener errors
-        // must not prevent a client from reaching that peer.
-        let _ = ensure_local_speedtest_servers(&context);
-        let upload_ok = run_tunnel_speed_live_worker(&context, &job_id, &tunnel, bind_ip.as_deref(), false);
-        let download_ok = run_tunnel_speed_live_worker(&context, &job_id, &tunnel, bind_ip.as_deref(), true);
-        let ping_ok = ping_handle.join().unwrap_or(false);
-
-        let final_status = if ping_ok && upload_ok && download_ok {
-            "completed"
-        } else {
-            "failed"
-        };
-        let _ = update_tunnel_diagnostics_job(&context, &job_id, |job| {
-            job.status = final_status.to_string();
-            job.elapsed_seconds = job.elapsed_seconds.max(job.total_seconds);
-            job.finished_at_unix = Some(db::unix_now());
-        });
-    });
 }
 
 fn build_monitor_analytics(
@@ -2074,6 +1810,12 @@ fn summarize_monitor_analytics(
     }
 }
 
+fn bundled_icon(bytes: &[u8], content_type: &str) -> Response {
+    let mut response = bundled_font_response(bytes);
+    response.content_type = content_type.to_owned();
+    response
+}
+
 fn bundled_svg_response(bytes: &[u8]) -> Response {
     // Only these authored, embedded SVGs are served. Arbitrary SVG uploads remain disabled.
     Response { status: 200, content_type: "image/svg+xml".into(),
@@ -2127,17 +1869,6 @@ fn validate_tunnel_speedtest(check: &TunnelCheck) -> Result<(), String> {
     Ok(())
 }
 
-fn tunnel_speedtest_parameters(check: &TunnelCheck, bind_ip: Option<&str>) -> Result<(std::net::SocketAddr, IpAddr, String), String> {
-    let token = check.speedtest_token.as_deref().ok_or_else(|| "Set the same speed-test token on this tunnel and its peer to enable native throughput tests.".to_string())?;
-    crate::speedtest::validate_token(token)?;
-    let peer_ip = check.inner_probe.as_deref().unwrap_or("").trim().parse::<IpAddr>()
-        .map_err(|_| "Set the peer's inner tunnel IP before running a speed test.".to_string())?;
-    let local_ip = bind_ip.unwrap_or("").trim().parse::<IpAddr>()
-        .map_err(|_| "Set this server's inner tunnel IP before running a speed test.".to_string())?;
-    if local_ip == peer_ip { return Err("Speed tests need a remote tunnel peer; local loopback tests are not tunnel throughput.".to_string()); }
-    Ok((std::net::SocketAddr::new(peer_ip, check.speedtest_port), local_ip, token.to_string()))
-}
-
 fn build_tunnel_ping_args(check: &TunnelCheck, target: &str, count: u32) -> Vec<String> {
     let timeout_secs = check.timeout_ms.clamp(1, 30_000).div_ceil(1000);
     let interface = check.interface.as_deref().or(check.source_interface.as_deref());
@@ -2170,207 +1901,6 @@ fn run_bounded_tunnel_ping(check: &TunnelCheck, target: &str, count: u32) -> Res
     let args = build_tunnel_ping_args(check, target, count);
     let budget = check.timeout_ms.clamp(1_000, 30_000) + u64::from(count.saturating_sub(1)) * 1000;
     crate::guarded_ip::ping(&args.iter().map(String::as_str).collect::<Vec<_>>(), budget)
-}
-
-fn run_tunnel_ping_live_worker(
-    context: &Arc<AppContext>,
-    job_id: &str,
-    check: &TunnelCheck,
-) -> bool {
-    let Some(target) = check.inner_probe.as_deref().map(str::trim).filter(|value| !value.is_empty()) else {
-        let _ = update_tunnel_diagnostics_job(context, job_id, |job| {
-            job.ping.phase = "error".to_string();
-            job.ping.error = Some("this tunnel monitor does not have an inner probe target".to_string());
-        });
-        return false;
-    };
-
-    let _ = update_tunnel_diagnostics_job(context, job_id, |job| {
-        job.ping.phase = "running".to_string();
-        job.ping.raw_output.clear();
-        job.ping.error = None;
-    });
-
-    let mut latencies = Vec::new();
-    let mut raw_chunks = Vec::new();
-    let mut failed_samples = 0_u32;
-
-    for sample_index in 0..TUNNEL_DIAGNOSTICS_PING_COUNT {
-        let (summary, sample_latency_ms, sample_failed) = match run_bounded_tunnel_ping(check, target, 1) {
-            Ok(summary) => {
-                let (_, avg_latency_ms, _) = parse_ping_aggregate_latencies(&summary);
-                (summary, avg_latency_ms, avg_latency_ms.is_none())
-            }
-            Err(error) => (
-                format!("failed to run ping: {error}"),
-                None,
-                true,
-            ),
-        };
-
-        if let Some(latency) = sample_latency_ms {
-            latencies.push(latency);
-        } else if sample_failed {
-            failed_samples = failed_samples.saturating_add(1);
-        }
-        raw_chunks.push(truncate_text(&summary, 220));
-
-        let completed_samples = sample_index + 1;
-        let avg_latency_ms = if latencies.is_empty() {
-            None
-        } else {
-            Some(latencies.iter().sum::<f64>() / latencies.len() as f64)
-        };
-        let min_latency_ms = latencies.iter().copied().reduce(f64::min);
-        let max_latency_ms = latencies.iter().copied().reduce(f64::max);
-        let packet_loss_percent = if completed_samples == 0 {
-            None
-        } else {
-            Some((failed_samples as f64 / completed_samples as f64) * 100.0)
-        };
-
-        let _ = update_tunnel_diagnostics_job(context, job_id, |job| {
-            job.ping.avg_latency_ms = avg_latency_ms;
-            job.ping.min_latency_ms = min_latency_ms;
-            job.ping.max_latency_ms = max_latency_ms;
-            job.ping.packet_loss_percent = packet_loss_percent;
-            job.ping.completed_samples = completed_samples;
-            job.ping.raw_output = truncate_text(&raw_chunks.join("\n\n"), 900);
-            job.ping.phase = if completed_samples >= TUNNEL_DIAGNOSTICS_PING_COUNT {
-                if latencies.is_empty() { "error" } else { "completed" }
-            } else {
-                "running"
-            }
-            .to_string();
-            job.ping.error = if latencies.is_empty() && completed_samples >= TUNNEL_DIAGNOSTICS_PING_COUNT {
-                Some("all ping samples failed".to_string())
-            } else {
-                None
-            };
-            job.elapsed_seconds = job.elapsed_seconds.max(completed_samples as u64);
-        });
-
-        if completed_samples < TUNNEL_DIAGNOSTICS_PING_COUNT {
-            thread::sleep(Duration::from_secs(1));
-        }
-    }
-
-    !latencies.is_empty()
-}
-
-fn run_tunnel_speed_live_worker(
-    context: &Arc<AppContext>, job_id: &str, check: &TunnelCheck,
-    bind_ip: Option<&str>, reverse: bool,
-) -> bool {
-    let _ = update_tunnel_diagnostics_job(context, job_id, |job| {
-        let target = if reverse { &mut job.download } else { &mut job.upload };
-        target.phase = "running".to_string();
-        target.error = None;
-        target.raw_output.clear();
-    });
-    let parameters = tunnel_speedtest_parameters(check, bind_ip);
-    let result = parameters.and_then(|(peer, local_ip, token)| {
-        crate::speedtest::measure(peer, local_ip, &token,
-            if reverse { crate::speedtest::Direction::Download } else { crate::speedtest::Direction::Upload },
-            Duration::from_secs(TUNNEL_DIAGNOSTICS_SECONDS), TUNNEL_DIAGNOSTICS_PARALLEL,
-            |sample| {
-                let _ = update_tunnel_diagnostics_job(context, job_id, |job| {
-                    let target = if reverse { &mut job.download } else { &mut job.upload };
-                    target.current_mbps = Some(sample.current_mbps);
-                    target.avg_mbps = Some(sample.average_mbps);
-                    target.peak_mbps = Some(target.peak_mbps.unwrap_or(0.0).max(sample.current_mbps));
-                    target.bytes = Some(sample.bytes);
-                    target.completed_seconds = (sample.seconds as u64).min(TUNNEL_DIAGNOSTICS_SECONDS);
-                    target.raw_output = format!("Native TCP {}: {:.1} Mbps, {} bytes across the tunnel. Upload live samples count sent bytes; final upload counts peer-confirmed bytes.",
-                        if reverse { "download" } else { "upload" }, sample.current_mbps, sample.bytes);
-                    job.elapsed_seconds = job.upload.completed_seconds + job.download.completed_seconds;
-                });
-            })
-    });
-    let success = result.is_ok();
-    let _ = update_tunnel_diagnostics_job(context, job_id, |job| {
-        let target = if reverse { &mut job.download } else { &mut job.upload };
-        match result {
-            Ok(measurement) => {
-                target.phase = "completed".to_string();
-                target.current_mbps = Some(measurement.mbps);
-                target.avg_mbps = Some(measurement.mbps);
-                target.peak_mbps = Some(target.peak_mbps.unwrap_or(0.0).max(measurement.mbps));
-                target.bytes = Some(measurement.bytes);
-                target.completed_seconds = TUNNEL_DIAGNOSTICS_SECONDS;
-                target.raw_output = format!("Native TCP {}: {:.1} Mbps, {} received bytes over {:.2}s (4 streams). This measures tunnel throughput, not internet speed.",
-                    if reverse { "download" } else { "upload" }, measurement.mbps, measurement.bytes, measurement.seconds);
-            }
-            Err(error) => {
-                target.phase = "error".to_string();
-                target.error = Some(error.clone());
-                target.raw_output = error;
-            }
-        }
-        job.elapsed_seconds = job.upload.completed_seconds + job.download.completed_seconds;
-    });
-    success
-}
-
-fn run_tunnel_ping_average(check: &TunnelCheck) -> AdminTunnelPingSummary {
-    let Some(target) = check.inner_probe.as_deref().map(str::trim).filter(|value| !value.is_empty()) else {
-        return AdminTunnelPingSummary {
-            avg_latency_ms: None,
-            min_latency_ms: None,
-            max_latency_ms: None,
-            packet_loss_percent: None,
-            sample_count: TUNNEL_DIAGNOSTICS_PING_COUNT,
-            raw_output: String::new(),
-            error: Some("this tunnel monitor does not have an inner probe target".to_string()),
-        };
-    };
-
-    let summary = match run_bounded_tunnel_ping(check, target, TUNNEL_DIAGNOSTICS_PING_COUNT) {
-        Ok(summary) => summary,
-        Err(error) => {
-            return AdminTunnelPingSummary {
-                avg_latency_ms: None,
-                min_latency_ms: None,
-                max_latency_ms: None,
-                packet_loss_percent: None,
-                sample_count: TUNNEL_DIAGNOSTICS_PING_COUNT,
-                raw_output: String::new(),
-                error: Some(format!("failed to run ping: {error}")),
-            }
-        }
-    };
-
-    let (min_latency_ms, avg_latency_ms, max_latency_ms) = parse_ping_aggregate_latencies(&summary);
-    let packet_loss_percent = parse_ping_packet_loss(&summary);
-    let error = avg_latency_ms.is_none().then(|| "No usable ping samples".to_string());
-
-    AdminTunnelPingSummary {
-        avg_latency_ms,
-        min_latency_ms,
-        max_latency_ms,
-        packet_loss_percent,
-        sample_count: TUNNEL_DIAGNOSTICS_PING_COUNT,
-        raw_output: truncate_text(&summary, 900),
-        error,
-    }
-}
-
-fn run_tunnel_speed_transfer(check: &TunnelCheck, bind_ip: Option<&str>, reverse: bool) -> AdminTunnelIperfSummary {
-    let result = tunnel_speedtest_parameters(check, bind_ip).and_then(|(peer, local_ip, token)| {
-        crate::speedtest::measure(peer, local_ip, &token,
-            if reverse { crate::speedtest::Direction::Download } else { crate::speedtest::Direction::Upload },
-            Duration::from_secs(TUNNEL_DIAGNOSTICS_SECONDS), TUNNEL_DIAGNOSTICS_PARALLEL, |_| {})
-    });
-    match result {
-        Ok(measurement) => AdminTunnelIperfSummary {
-            mbps: Some(measurement.mbps), bytes: Some(measurement.bytes), retransmits: None,
-            seconds: Some(measurement.seconds),
-            raw_output: format!("Native tunnel {}: {:.1} Mbps, {} received bytes over {:.2}s (4 TCP streams).",
-                if reverse { "download" } else { "upload" }, measurement.mbps, measurement.bytes, measurement.seconds),
-            error: None,
-        },
-        Err(error) => AdminTunnelIperfSummary { mbps: None, bytes: None, retransmits: None, seconds: None, raw_output: String::new(), error: Some(error) },
-    }
 }
 
 fn effective_tunnel_probe_ip_version(target: &str, requested: IpVersion) -> IpVersion {
@@ -2444,27 +1974,6 @@ fn parse_ping_aggregate_latencies(text: &str) -> (Option<f64>, Option<f64>, Opti
         return (min_value, avg_value, max_value);
     }
     (None, None, None)
-}
-
-fn parse_ping_packet_loss(text: &str) -> Option<f64> {
-    for line in text.lines() {
-        let marker = "packet loss";
-        let Some(index) = line.find(marker) else {
-            continue;
-        };
-        let prefix = &line[..index];
-        let value = prefix
-            .split(',')
-            .next_back()
-            .unwrap_or("")
-            .replace('%', "")
-            .trim()
-            .to_string();
-        if let Ok(parsed) = value.parse::<f64>() {
-            return Some(parsed);
-        }
-    }
-    None
 }
 
 fn first_non_empty_line(text: &str) -> &str {
@@ -2879,6 +2388,8 @@ fn sync_network_runtime_state(context: &Arc<AppContext>) -> Result<(), String> {
     if errors.is_empty() {Ok(())} else {Err(errors.join(" | "))}
 }
 
+include!("form_secrets.rs");
+
 fn handle_settings_update(
     context: &Arc<AppContext>,
     mut settings: AppSettings,
@@ -2894,7 +2405,12 @@ fn handle_settings_update(
     update_string_field(&request, "contact_email", &mut settings.contact_email);
     update_string_field(&request, "contact_telegram", &mut settings.contact_telegram);
     update_string_field(&request, "contact_phone", &mut settings.contact_phone);
-    update_string_field(&request, "telegram_bot_token", &mut settings.telegram_bot_token);
+    update_secret_field(&request, "telegram_bot_token", &mut settings.telegram_bot_token);
+    let original_proxy = (
+        settings.telegram_socks5_host.clone(),
+        settings.telegram_socks5_port,
+        settings.telegram_socks5_username.clone(),
+    );
     update_string_field(
         &request,
         "telegram_admin_chat_id",
@@ -2910,7 +2426,7 @@ fn handle_settings_update(
         "telegram_socks5_username",
         &mut settings.telegram_socks5_username,
     );
-    update_string_field(
+    update_secret_field(
         &request,
         "telegram_socks5_password",
         &mut settings.telegram_socks5_password,
@@ -2928,7 +2444,9 @@ fn handle_settings_update(
     update_string_field(&request, "ssl_key_path", &mut settings.ssl_key_path);
     update_string_field(&request, "notes", &mut settings.notes);
     apply_theme_preset_selection(&request, &mut settings);
-    settings.default_language = UiLanguage::from_str(request.form_value("default_language"));
+    if request.form.contains_key("default_language") {
+        settings.default_language = UiLanguage::from_str(request.form_value("default_language"));
+    }
     settings.dark_mode_default = parse_form_bool(&request, "dark_mode_default", settings.dark_mode_default);
     settings.telegram_failure_threshold = request
         .form_value("telegram_failure_threshold")
@@ -2943,6 +2461,15 @@ fn handle_settings_update(
         .ok()
         .filter(|value| *value > 0)
         .unwrap_or(settings.telegram_socks5_port);
+    if (original_proxy.0 != settings.telegram_socks5_host
+        || original_proxy.1 != settings.telegram_socks5_port
+        || original_proxy.2 != settings.telegram_socks5_username)
+        && !settings.telegram_socks5_password.is_empty()
+        && request.form_value("telegram_socks5_password").trim().is_empty()
+    {
+        return redirect_with_flash(&request, AdminSection::Notifications.path(),
+            "Re-enter or clear the saved proxy password when changing the proxy or its username.");
+    }
     if let Err(error) = apply_uploaded_branding_assets(context, &request, &mut settings) {
         return redirect_with_flash(&request, AdminSection::Settings.path(), &error);
     }
@@ -3195,16 +2722,46 @@ fn handle_check_save(context: &Arc<AppContext>, _settings: AppSettings, request:
     };
     if let Some(existing) = previous.as_ref() {
         preserve_esp_watchdog(&request, existing, &mut definition);
+        let forget = !matches!(definition, CheckDefinition::Tunnel(_))
+            && parse_form_bool(&request, "forget_monitor_credentials", false);
+        if check_json_input.is_empty() && !forget {
+            if let Err(message) = preserve_form_secrets(existing, &mut definition) {
+                return redirect_with_flash(&request, return_section.path(), message);
+            }
+        }
     }
     // Validate the effective settings, including flags inherited from old clients,
     // before retiring any working interface.
-    if let CheckDefinition::Tunnel(check) = &definition {
-        if check_json_input.is_empty() || check.protocol == TunnelProtocol::Esp {
-            if let Err(error) = runner::validate_tunnel_configuration(check)
-                .and_then(|_| validate_tunnel_speedtest(check))
-            {
-                return redirect_with_flash(&request, return_section.path(), &error);
+    if let CheckDefinition::Tunnel(check) = &mut definition {
+        let mut validate = || -> Result<(), String> {
+            if check_json_input.is_empty() {
+                if parse_form_bool(&request, "clear_speedtest_token", false) {
+                    check.speedtest_token = None;
+                }
+                if check.auto_create_interface && !observes_esp(check) {
+                    auto_fill_generated_tunnel_fields(check)?;
+                }
             }
+            if check.protocol == TunnelProtocol::Esp && !observes_esp(check)
+                && !matches!(&previous, Some(CheckDefinition::Tunnel(t)) if t.protocol == TunnelProtocol::Esp)
+                && (check.esp_key_derivation != crate::config::EspKeyDerivation::HkdfSha256
+                    || check.esp_cipher != crate::config::EspCipher::AesCbcHmacSha256) {
+                return Err("For a new managed ESP tunnel use HKDF, CBC/HMAC and a fresh shared secret.".into());
+            }
+            crate::profiles::apply(check, request.form_value("performance_profile"),
+                request.form_value("security_profile"))?;
+            runner::validate_tunnel_configuration(check)?;
+            validate_tunnel_speedtest(check)?;
+            let old = match previous.as_ref() {
+                Some(CheckDefinition::Tunnel(prior)) => Some(prior),
+                _ => None,
+            };
+            let enabled = parse_form_bool(&request, "enabled", replaced_check_row.as_ref().map_or(true, |old| old.enabled));
+            api::tunnels::preflight(context, check, old, enabled).map_err(|e| e.message)?;
+            Ok(())
+        };
+        if let Err(error) = validate() {
+            return redirect_with_flash(&request, return_section.path(), &error);
         }
     }
     let check_json = match serde_json::to_string_pretty(&definition) {
@@ -3264,6 +2821,7 @@ fn handle_check_save(context: &Arc<AppContext>, _settings: AppSettings, request:
             retire_runtime = true;
         }
     }
+    realtime::activity(&check_id, "saving");
     match context.db.upsert_check(&row) {
         Ok(_) => {
             invalidate_check_runtime(context, &check_id, retire_runtime);
@@ -3277,9 +2835,16 @@ fn handle_check_save(context: &Arc<AppContext>, _settings: AppSettings, request:
             if let Err(error) = ensure_local_speedtest_servers(context) {
                 eprintln!("native speed-test helper warning: {error}");
             }
+            realtime::activity(&check_id, "saved");
+            if row.enabled {
+                let _ = queue_check(context, &check_id);
+            }
             redirect_with_flash(&request, return_section.path(), "check_saved")
         }
-        Err(error) => redirect_with_flash(&request, return_section.path(), &error),
+        Err(error) => {
+            realtime::activity(&check_id, "failed");
+            redirect_with_flash(&request, return_section.path(), &error)
+        }
     }
 }
 
@@ -3670,7 +3235,8 @@ fn cleanup_tunnel_resources(context: &Arc<AppContext>, check: &TunnelCheck) -> R
                     if shared.interface || shared.protocol { return Ok(()); }
                     remove_owned_esp(interface, commands, crate::guarded_ip::run)
                 })?;
-            } else if !shared.interface && check.protocol != TunnelProtocol::Esp {
+            } else if !shared.interface && check.protocol != TunnelProtocol::Esp && !check.protocol.is_daemon() {
+                api::tunnels::verify_link(check).map_err(|e| e.message)?;
                 if !shared.protocol {
                     cleanup_l2tp_objects(check)?;
                     cleanup_encap_receive_port(check)?;
@@ -4007,13 +3573,8 @@ fn ensure_source_ip_engine_key(data_dir: &str) -> Result<(), String> {
         return Ok(());
     }
     let secret = random_hex(24)?;
-    fs::write(&key_path, format!("{secret}\n"))
-        .map_err(|error| format!("failed to write source ip engine key: {error}"))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600));
-    }
+    private_file(&key_path)?.write_all(format!("{secret}\n").as_bytes())
+        .map_err(|_| "Could not initialize source IP engine key")?;
     Ok(())
 }
 
@@ -4231,6 +3792,11 @@ fn handle_backup_target_save(context: &Arc<AppContext>, request: Request) -> Res
     }
     if protocol == "s3" && request.form_value("s3_bucket").trim().is_empty() {
         return redirect_with_flash(&request, AdminSection::Backups.path(), "s3 bucket is required");
+    }
+    if !backup_destination_safe(&protocol, request.form_value("endpoint"),
+        request.form_value("s3_bucket"), request.form_value("s3_endpoint"), request.form_value("remote_path"))
+    {
+        return redirect_with_flash(&request, AdminSection::Backups.path(), BACKUP_DESTINATION_ERROR);
     }
     let enabled = parse_form_bool(&request, "enabled", true);
     match context.db.add_backup_target(
@@ -4455,6 +4021,10 @@ fn upload_backup_with_retention(
     archive_path: &Path,
     archive_name: &str,
 ) -> Result<String, String> {
+    if !backup_destination_safe(&target.protocol, &target.endpoint,
+        &target.s3_bucket, &target.s3_endpoint, &target.remote_path) {
+        return Err(BACKUP_DESTINATION_ERROR.into());
+    }
     prune_old_backup_records(context, job, target, job.retention_count.saturating_sub(1) as usize)?;
     match upload_backup_to_target(target, archive_path, archive_name) {
         Ok(locator) => Ok(locator),
@@ -4568,21 +4138,12 @@ fn upload_backup_via_curl(
 ) -> Result<String, String> {
     let remote_url = format!("{}{}", backup_target_base_url(target), archive_name);
     let mut command = Command::new("curl");
-    command.args(["-fsS", "--connect-timeout", "12", "--max-time", "0", "-T"]);
+    command.args(["--disable", "--globoff", "-fsS", "--connect-timeout", "12",
+        "--max-time", "86400", "--speed-limit", "1", "--speed-time", "120", "-T"]);
     command.arg(archive_path);
-    if !target.username.trim().is_empty() || !target.password.trim().is_empty() {
-        command.arg("--user");
-        command.arg(format!("{}:{}", target.username, target.password));
-    }
     command.arg(&remote_url);
-    let output = command
-        .output()
-        .map_err(|error| format!("failed to start backup upload: {error}"))?;
-    if output.status.success() {
-        Ok(remote_url)
-    } else {
-        Err(stderr_or_status(&output, "backup upload failed"))
-    }
+    backup_curl(command, target, false)?;
+    Ok(remote_url)
 }
 
 fn upload_backup_via_s3(
@@ -4617,7 +4178,7 @@ fn upload_backup_via_s3(
     if output.status.success() {
         Ok(remote_uri)
     } else {
-        Err(stderr_or_status(&output, "s3 upload failed"))
+        Err(backup_transfer_error(&output, "S3 upload failed. Check the endpoint and bucket permissions."))
     }
 }
 
@@ -4633,11 +4194,7 @@ fn delete_backup_via_curl(target: &BackupTarget, archive_name: &str) -> Result<(
     let remote_dir = backup_target_base_url(target);
     let remote_file = build_target_relative_remote_file(target, archive_name);
     let mut command = Command::new("curl");
-    command.args(["-fsS"]);
-    if !target.username.trim().is_empty() || !target.password.trim().is_empty() {
-        command.arg("--user");
-        command.arg(format!("{}:{}", target.username, target.password));
-    }
+    command.args(["--disable", "--globoff", "-fsS", "--connect-timeout", "12", "--max-time", "60"]);
     command.arg("-Q");
     if target.protocol == "sftp" {
         command.arg(format!("rm {remote_file}"));
@@ -4651,19 +4208,7 @@ fn delete_backup_via_curl(target: &BackupTarget, archive_name: &str) -> Result<(
         command.arg(format!("DELE {}", archive_name));
         command.arg(remote_dir);
     }
-    let output = command
-        .output()
-        .map_err(|error| format!("failed to start remote delete: {error}"))?;
-    if output.status.success() {
-        Ok(())
-    } else {
-        let message = stderr_or_status(&output, "remote delete failed");
-        if backup_error_looks_like_missing(&message) {
-            Ok(())
-        } else {
-            Err(message)
-        }
-    }
+    backup_curl(command, target, true)
 }
 
 fn delete_backup_via_s3(target: &BackupTarget, archive_name: &str) -> Result<(), String> {
@@ -4693,7 +4238,7 @@ fn delete_backup_via_s3(target: &BackupTarget, archive_name: &str) -> Result<(),
     if output.status.success() {
         Ok(())
     } else {
-        let message = stderr_or_status(&output, "s3 delete failed");
+        let message = backup_transfer_error(&output, "S3 delete failed. Check bucket access.");
         if backup_error_looks_like_missing(&message) {
             Ok(())
         } else {
@@ -4801,20 +4346,6 @@ fn command_path(program: &str) -> Option<PathBuf> {
             .map(|segment| segment.join(program))
             .find(|candidate| candidate.is_file())
     })
-}
-
-fn stderr_or_status(output: &std::process::Output, fallback: &str) -> String {
-    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-    if !stderr.is_empty() {
-        stderr
-    } else {
-        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        if !stdout.is_empty() {
-            stdout
-        } else {
-            format!("{fallback} (status {})", output.status)
-        }
-    }
 }
 
 fn parse_form_multi_values(request: &Request, name: &str) -> Vec<String> {
@@ -5775,6 +5306,11 @@ fn run_monitor_cycle(context: &Arc<AppContext>) -> Result<u64, String> {
             .collect::<BTreeMap<_, _>>();
         let definitions = load_check_definitions(&filtered_rows)?;
         let cycle_interval_secs = min_check_interval_secs(&definitions);
+        let requested = context.pending.take();
+        for id in &requested {
+            runtime.monitor_state.last_check_run_unix.remove(id);
+            realtime::activity(id, "checking");
+        }
         let agent_snapshot = runner::run_cycle(
             &crate::config::AgentConfig {
                 agent_id: settings.agent_id.clone(),
@@ -5786,6 +5322,15 @@ fn run_monitor_cycle(context: &Arc<AppContext>) -> Result<u64, String> {
             },
             &mut runtime.monitor_state,
         );
+        for result in &agent_snapshot.results {
+            if requested.contains(&result.id) {
+                realtime::activity(&result.id, match result.status {
+                    CheckStatus::Up => "healthy",
+                    CheckStatus::Degraded => "degraded",
+                    CheckStatus::Down => "failed",
+                });
+            }
+        }
         save_persisted_state(&context.state_file, &runtime.monitor_state)?;
         (agent_snapshot, check_labels, cycle_interval_secs)
     };
@@ -5816,6 +5361,7 @@ fn run_monitor_cycle(context: &Arc<AppContext>) -> Result<u64, String> {
         &snapshot.results,
         &summary_json,
     )?;
+    realtime::observe(&snapshot.results);
 
     if let Err(error) = maybe_process_telegram_notifications(
         context,
@@ -6180,6 +5726,8 @@ fn maybe_process_telegram_notifications(
 
     let threshold = settings.telegram_failure_threshold.max(1);
     let mut notifications = Vec::new();
+    let groups = esp_group_messages(results, check_labels);
+    let mut grouped_messages = Vec::new();
     let current_offset = {
         let mut runtime = context
             .runtime
@@ -6191,6 +5739,15 @@ fn maybe_process_telegram_notifications(
             .failure_counters
             .retain(|check_id, _| results.iter().any(|result| result.id == *check_id));
 
+        // Send the first shared prerequisite failure immediately. Never wait
+        // for the per-monitor Telegram threshold to catch a lost uplink.
+        let active = &mut runtime.monitor_state.esp_alerts;
+        active.retain(|group| groups.contains_key(group));
+        for (key, message) in &groups {
+            if !active.contains(key) {
+                grouped_messages.push((key.clone(), message.clone()));
+            }
+        }
         for result in results {
             let entry = runtime
                 .monitor_state
@@ -6198,6 +5755,11 @@ fn maybe_process_telegram_notifications(
                 .entry(result.id.clone())
                 .or_insert_with(FailureCounterState::default);
 
+            if esp_group(result).is_some() {
+                // A later, unrelated peer failure starts a fresh threshold.
+                *entry = FailureCounterState::default();
+                continue;
+            }
             if entry.last_observed_at_unix == result.observed_at_unix {
                 continue;
             }
@@ -6236,6 +5798,21 @@ fn maybe_process_telegram_notifications(
         save_persisted_state(&context.state_file, &runtime.monitor_state)?;
         runtime.monitor_state.telegram_update_offset
     };
+
+    for (group, message) in grouped_messages {
+        let mut delivered = true;
+        for chat in &admin_chat_ids {
+            if send_telegram_message_to_chat(settings, chat, &message).is_err() {
+                delivered = false;
+                eprintln!("ESP incident delivery failed. Check Telegram configuration.");
+            }
+        }
+        if delivered {
+            let mut runtime = context.runtime.lock().map_err(|_| "Monitor state busy")?;
+            runtime.monitor_state.esp_alerts.insert(group);
+            save_persisted_state(&context.state_file, &runtime.monitor_state)?;
+        }
+    }
 
     for notification in notifications {
         let text = build_telegram_notification_text(&notification, check_labels);
@@ -6536,143 +6113,7 @@ fn send_telegram_message_to_chat(
     Ok(())
 }
 
-fn telegram_api_request(
-    settings: &AppSettings,
-    method: &str,
-    payload: &Value,
-) -> Result<Value, String> {
-    if settings.telegram_bot_token.trim().is_empty() {
-        return Err("telegram bot token is not configured".to_string());
-    }
-
-    let payload_json = serde_json::to_string(payload)
-        .map_err(|error| format!("failed to encode telegram request: {error}"))?;
-    let mut command = Command::new("curl");
-    command
-        .arg("--silent")
-        .arg("--show-error")
-        .arg("--max-time")
-        .arg("20")
-        .arg("--request")
-        .arg("POST")
-        .arg("--header")
-        .arg("Content-Type: application/json");
-
-    if !settings.telegram_socks5_host.trim().is_empty() {
-        command.arg("--socks5-hostname").arg(format!(
-            "{}:{}",
-            settings.telegram_socks5_host.trim(),
-            settings.telegram_socks5_port
-        ));
-        if !settings.telegram_socks5_username.trim().is_empty()
-            || !settings.telegram_socks5_password.trim().is_empty()
-        {
-            command.arg("--proxy-user").arg(format!(
-                "{}:{}",
-                settings.telegram_socks5_username.trim(),
-                settings.telegram_socks5_password.trim()
-            ));
-        }
-    }
-
-    let output = command
-        .arg("--data")
-        .arg(payload_json)
-        .arg(format!(
-            "https://api.telegram.org/bot{}/{}",
-            settings.telegram_bot_token.trim(),
-            method.trim()
-        ))
-        .output()
-        .map_err(|error| format!("failed to execute curl for telegram api: {error}"))?;
-
-    if !output.status.success() {
-        return Err(
-            String::from_utf8_lossy(&output.stderr)
-                .trim()
-                .to_string(),
-        );
-    }
-
-    let response: Value = serde_json::from_slice(&output.stdout)
-        .map_err(|error| format!("failed to parse telegram api response: {error}"))?;
-    if response.get("ok").and_then(Value::as_bool) == Some(true) {
-        Ok(response)
-    } else {
-        Err(response
-            .get("description")
-            .and_then(Value::as_str)
-            .unwrap_or("telegram api request failed")
-            .to_string())
-    }
-}
-
-fn telegram_api_request_force_socks(
-    settings: &AppSettings,
-    method: &str,
-    payload: &Value,
-) -> Result<Value, String> {
-    if settings.telegram_bot_token.trim().is_empty() {
-        return Err("telegram bot token is not configured".to_string());
-    }
-    if settings.telegram_socks5_host.trim().is_empty() {
-        return Err("telegram socks5 host is not configured".to_string());
-    }
-
-    let payload_json = serde_json::to_string(payload)
-        .map_err(|error| format!("failed to encode telegram request: {error}"))?;
-    let mut command = Command::new("curl");
-    command
-        .arg("--silent")
-        .arg("--show-error")
-        .arg("--max-time")
-        .arg("20")
-        .arg("--request")
-        .arg("POST")
-        .arg("--header")
-        .arg("Content-Type: application/json")
-        .arg("--socks5-hostname")
-        .arg(format!(
-            "{}:{}",
-            settings.telegram_socks5_host.trim(),
-            settings.telegram_socks5_port
-        ));
-
-    let socks_user = settings.telegram_socks5_username.trim();
-    let socks_pass = settings.telegram_socks5_password.trim();
-    if !socks_user.is_empty() && !socks_pass.is_empty() {
-        command
-            .arg("--proxy-user")
-            .arg(format!("{socks_user}:{socks_pass}"));
-    }
-
-    let output = command
-        .arg("--data")
-        .arg(payload_json)
-        .arg(format!(
-            "https://api.telegram.org/bot{}/{}",
-            settings.telegram_bot_token.trim(),
-            method.trim()
-        ))
-        .output()
-        .map_err(|error| format!("failed to execute curl for telegram api: {error}"))?;
-
-    if !output.status.success() {
-        return Err(String::from_utf8_lossy(&output.stderr).trim().to_string());
-    }
-
-    let response: Value = serde_json::from_slice(&output.stdout)
-        .map_err(|error| format!("failed to parse telegram api response: {error}"))?;
-    if response.get("ok").and_then(Value::as_bool) == Some(true) {
-        Ok(response)
-    } else {
-        Err(response
-            .get("description")
-            .and_then(Value::as_str)
-            .unwrap_or("telegram api request failed")
-            .to_string())
-    }
-}
+include!("telegram.rs");
 
 fn build_warnings(settings: &AppSettings) -> Vec<String> {
     let mut warnings = Vec::new();
@@ -6809,6 +6250,11 @@ fn default_tunnel_interface_name(protocol: TunnelProtocol, check_id: &str) -> Op
     }
 
     let prefix = match protocol {
+        TunnelProtocol::Openvpn => "ovpn",
+        TunnelProtocol::Fastd => "fast",
+        TunnelProtocol::Nebula => "neb",
+        TunnelProtocol::Tinc => "tinc",
+        TunnelProtocol::Yggdrasil => "ygg",
         TunnelProtocol::Gre => "gre",
         TunnelProtocol::Gretap => "gtap",
         TunnelProtocol::Vxlan => "vx",
@@ -6849,14 +6295,6 @@ fn auto_fill_generated_tunnel_fields(check: &mut TunnelCheck) -> Result<(), Stri
         }
         if check.tunnel_key.is_none() {
             check.tunnel_key = Some(format!("im-{:08x}", stable_positive_u32(&check.id)));
-        }
-    }
-
-    if matches!(check.protocol, TunnelProtocol::Esp)
-        && check.esp_key_derivation == crate::config::EspKeyDerivation::Legacy
-        && check.tunnel_key.is_none() {
-        if let Some(generated) = default_generated_esp_key(check) {
-            check.tunnel_key = Some(generated);
         }
     }
 
@@ -6927,47 +6365,6 @@ fn default_generated_tun_port(check: &TunnelCheck, base: u16) -> u16 {
         check.outer_remote.as_deref().unwrap_or("remote"),
     )) % 900) as u16;
     base.saturating_add(offset)
-}
-
-fn default_generated_esp_key(check: &TunnelCheck) -> Option<String> {
-    let seed = esp_shared_seed(check)?;
-    Some(format!("0x{:x}", stable_positive_u32(&seed)))
-}
-
-fn esp_shared_seed(check: &TunnelCheck) -> Option<String> {
-    let local_inner = extract_ip_from_cidr(check.inner_local_cidr.as_deref()?)?;
-    let remote_inner = check.inner_probe.as_deref()?.trim();
-    if remote_inner.is_empty() {
-        return None;
-    }
-    let (first, second) = normalize_ip_pair(&local_inner, remote_inner)?;
-    Some(format!("esp|{first}|{second}"))
-}
-
-fn extract_ip_from_cidr(value: &str) -> Option<String> {
-    let trimmed = value.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let ip = trimmed.split('/').next()?.trim().parse::<IpAddr>().ok()?;
-    Some(ip.to_string())
-}
-
-fn normalize_ip_pair(left: &str, right: &str) -> Option<(String, String)> {
-    let left_ip = left.trim().parse::<IpAddr>().ok()?;
-    let right_ip = right.trim().parse::<IpAddr>().ok()?;
-    if ip_sort_key(&left_ip) <= ip_sort_key(&right_ip) {
-        Some((left_ip.to_string(), right_ip.to_string()))
-    } else {
-        Some((right_ip.to_string(), left_ip.to_string()))
-    }
-}
-
-fn ip_sort_key(ip: &IpAddr) -> (u8, Vec<u8>) {
-    match ip {
-        IpAddr::V4(address) => (4, address.octets().to_vec()),
-        IpAddr::V6(address) => (6, address.octets().to_vec()),
-    }
 }
 
 fn generated_l2tp_identifiers(check: &TunnelCheck) -> GeneratedL2tpIdentifiers {
@@ -7875,7 +7272,7 @@ fn build_check_definition_from_form(request: &Request) -> Result<CheckDefinition
             }
             let source_interface = form_optional(request, "source_interface")
                 .or_else(|| local_outer.as_deref().and_then(infer_interface_from_outer_local));
-            let mut check = TunnelCheck {
+            let check = TunnelCheck {
                 id: check_id,
                 interval_secs,
                 protocol,
@@ -7945,7 +7342,6 @@ fn build_check_definition_from_form(request: &Request) -> Result<CheckDefinition
                 min_rx_packets_delta: parse_u64_value(request, "min_rx_packets_delta", 1),
                 min_tx_packets_delta: parse_u64_value(request, "min_tx_packets_delta", 1),
             };
-            auto_fill_generated_tunnel_fields(&mut check)?;
             Ok(CheckDefinition::Tunnel(check))
         }
         "v2ray" | "v2ray_simulation" => {
@@ -8128,8 +7524,24 @@ fn save_persisted_state(path: &Path, state: &PersistedState) -> Result<(), Strin
     ensure_parent_dir(path.to_string_lossy().as_ref())?;
     let body = serde_json::to_string_pretty(state)
         .map_err(|error| format!("failed to serialize monitor state: {error}"))?;
-    fs::write(path, body)
-        .map_err(|error| format!("failed to write persisted state {}: {error}", path.display()))
+    let temp = path.with_extension(format!("{}.new", random_hex(12)?));
+    let mut file = private_file(&temp)?;
+    let result = file.write_all(body.as_bytes())
+        .and_then(|_| file.sync_all())
+        .and_then(|_| fs::rename(&temp, path));
+    if result.is_err() { let _ = fs::remove_file(&temp); }
+    result.map_err(|_| "Could not atomically update monitor state".into())
+}
+
+fn private_file(path: &Path) -> Result<fs::File, String> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path).map_err(|_| "Could not create a private runtime file".into())
 }
 
 fn seed_default_checks(db: &Database) -> Result<(), String> {
@@ -8716,7 +8128,7 @@ mod tunnel_cleanup_tests {
 
     fn esp_form() -> Request {
         Request {
-            method: "POST".into(), path: String::new(), raw_path: String::new(),
+            peer_ip: None, method: "POST".into(), path: String::new(), raw_path: String::new(),
             query: BTreeMap::new(), headers: BTreeMap::new(), cookies: BTreeMap::new(), body: vec![],
             form: [
                 ("kind", "tunnel"), ("check_id", "cleanup-test"), ("tunnel_protocol", "esp"),
@@ -8825,6 +8237,7 @@ mod tunnel_cleanup_tests {
 
     fn cleanup_context(directory: &Path) -> Arc<AppContext> {
         Arc::new(AppContext {
+        pending: CheckQueue::default(),
             db: Database::new(directory.join("must-not-access.db")),
             check_edits: Mutex::new(BTreeMap::new()),
             state_file: directory.join("state.json"), branding_dir: directory.join("branding"),

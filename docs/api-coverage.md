@@ -58,7 +58,7 @@ The [API guide](api.md) covers authentication, staged deployment and monitoring.
 | Servers | Rename, relocate or explicitly rebind a server | `PATCH /servers/{id}` | `servers:write` |
 | Servers | Remove registration without deleting the monitor | `DELETE /servers/{id}` | `servers:write` |
 | Servers | Read observed availability and latency | `GET /servers/{id}/health` | `servers:read` |
-| Servers | Read local agent CPU, memory, disk and bandwidth | `GET /servers/{id}/resources` | `servers:read` |
+| Servers | Read fresh agent CPU, memory, disk and bandwidth | `GET /servers/{id}/resources` | `servers:read` |
 | Servers | Inspect agent status independently of peer health | `GET /servers/{id}/agent` | `servers:read` |
 | Servers | Summarize observed samples for the date range | `GET /servers/{id}/statistics` | `servers:read` |
 | Servers | Read time-bucketed server samples | `GET /servers/{id}/history` | `servers:read` |

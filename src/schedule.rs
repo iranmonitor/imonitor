@@ -19,7 +19,7 @@ impl CheckQueue {
 
     fn wait(&self, timeout: Duration) {
         let ids = self.ids.lock().unwrap_or_else(|e| e.into_inner());
-        let _wait = self.wake.wait_timeout_while(ids, timeout, |ids| ids.is_empty());
+        let _wait = self.wake.wait_timeout_while(ids, timeout, |ids| !http::stopping() && ids.is_empty());
     }
 
     fn take(&self) -> BTreeSet<String> {

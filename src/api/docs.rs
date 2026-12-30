@@ -100,6 +100,8 @@ fn components() -> Value {
         "Server":object(json!({
             "id":string,"name":string,"location":string,"address":{"type":["string","null"]},
             "status":string,"agent_status":string,"monitor_id":{"type":["string","null"]},
+            "bound_at_unix":int,"agent_observed_at_unix":{"type":["integer","null"]},
+            "system":{"anyOf":[reference("SystemSample"),{"type":"null"}]},
             "observed_at_unix":{"type":["integer","null"]}, "latency_ms":decimal
         }), &[]),
         "Monitor":object(json!({
@@ -281,8 +283,10 @@ fn response_schema(r: &Route) -> Value {
         ("GET","/auth/me") => object(json!({"user_id":int,"username":s,"scopes":array(s.clone()),"expires_at_unix":int}), &[]),
         ("GET","/tokens") => reference("Token"),
         ("GET","/servers" | "/servers/{id}" | "/servers/{id}/health") | ("POST","/servers") | ("PATCH","/servers/{id}") => reference("Server"),
-        ("GET","/servers/{id}/agent") => object(json!({"id":s,"agent_status":s}), &[]),
-        ("GET","/servers/{id}/resources") => object(json!({"id":s,"system":{"anyOf":[reference("SystemSample"),{"type":"null"}]},"uptime_secs":decimal}), &[]),
+        ("GET","/servers/{id}/agent") => object(json!({"id":s,"agent_status":s,"version":{"type":["string","null"]},
+            "observed_at_unix":{"type":["integer","null"]}}), &[]),
+        ("GET","/servers/{id}/resources") => object(json!({"id":s,"agent_status":s,"system":{"anyOf":[reference("SystemSample"),{"type":"null"}]},
+            "rate_unit":s,"uptime_secs":decimal,"network":{"type":["object","null"]}}), &[]),
         ("POST","/servers/{id}/connectivity") => object(json!({"id":s,"method":s,"status":s,"latency_ms":decimal,"observed_at_unix":int}), &[]),
         ("GET","/monitors" | "/monitors/{id}") => reference("Monitor"),
         ("GET","/alerts") => reference("Alert"),

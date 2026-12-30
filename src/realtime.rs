@@ -72,6 +72,14 @@ impl Feed {
     }
 }
 
+// Notify authorized subscribers once per polling round. The HTTP reader
+// revalidates the registration and its credentials before disclosing samples.
+pub(super) fn agents() {
+    if let Some(topic) = feed().topics.get_mut("agents") {
+        topic.update(event("agents", &json!({"at": db::unix_now()})));
+    }
+}
+
 pub(super) fn activity(id: &str, stage: &'static str) {
     let mut feed = feed();
     feed.record(id, stage, db::unix_now());
@@ -378,6 +386,7 @@ fn allowed(topic: &str, identity: &api::Principal) -> bool {
     let scope = |name: &str| identity.is_admin() || identity.scopes.contains(name);
     match topic {
         "system" | "system:en" | "system:fa" => scope("monitoring:read"),
+        "agents" => scope("servers:read"),
         "checks" | "alerts" | "activity" => scope("monitoring:read") && scope("tunnels:read"),
         _ => valid_job(topic) && scope("speed:read"),
     }

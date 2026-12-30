@@ -49,6 +49,7 @@ events.onmessage = ({data}) => {
 | `system:en`, `system:fa` | `monitoring:read` | Localized HTML fragments for the existing panel. |
 | `checks` | `monitoring:read` and `tunnels:read` | Array of current monitor results. |
 | `alerts` | `monitoring:read` and `tunnels:read` | Same array filtered to down and degraded results. This reports observations independently of notification thresholds. |
+| `agents` | `servers:read` | Invalidation with Unix time `at` when a [remote polling round](remote-telemetry.md) finishes. Fetch fresh agent status and resources from the server API. |
 | `activity` | `monitoring:read` and `tunnels:read` | Up to 64 recent deployment and status records with `id`, `stage` and `at`. The list resets on restart. |
 | `speed:<job_id>` | `speed:read` | Current diagnostics job, including status, elapsed time, ping, upload and download progress. Raw helper output is omitted. Use the exact ID returned by the speed test. |
 

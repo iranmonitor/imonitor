@@ -10,11 +10,11 @@ mod auth;
 #[path = "api/docs.rs"]
 mod docs;
 #[path = "api/monitor.rs"]
-mod monitor;
+pub(super) mod monitor;
 #[path = "api/storage.rs"]
 mod storage;
 #[path = "api/tunnels.rs"]
-mod tunnels;
+pub(super) mod tunnels;
 
 pub(super) use auth::{admit_credential, admit_login, admit_source, principal, Principal};
 pub(super) use storage::init;
@@ -432,6 +432,8 @@ fn response(result: ApiResult, request_id: &str) -> Response {
         .with_header("X-Content-Type-Options", "nosniff");
     if status == 401 {
         response = response.with_header("WWW-Authenticate", "Bearer realm=\"iMonitor\"");
+    } else if status == 426 {
+        response = response.with_header("Upgrade", "websocket");
     } else if status == 429 {
         response = response.with_header("Retry-After", "60");
     }

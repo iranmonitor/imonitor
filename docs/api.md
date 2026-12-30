@@ -76,7 +76,7 @@ history = api("GET", "/servers/local/history", from_unix=now-3600,
 print(len(history["points"]))
 ```
 
-`GET /servers/{id}/history` reports observations for an enrolled server. CPU, RAM and disk are local agent evidence. `GET /metrics/history` accepts Unix seconds over a maximum 31-day range and 1–1000 points. System `rx_bps` and `tx_bps` are bytes per second. Treat missing samples and nulls as unknown. Check `truncated` when requesting historical incidents and monitor results. `DELETE /servers/{id}` removes the registration while retaining the source monitor.
+`GET /servers/{id}/history` reports observations for an enrolled server. Read the latest CPU, RAM, disk and network measurements from `GET /servers/{id}/resources`. Remote resources require [explicit pairing](remote-telemetry.md). Historical resource charts use local node samples. `GET /metrics/history` accepts Unix seconds over a maximum 31-day range and 1–1000 points. System `rx_bps` and `tx_bps` are bytes per second. Treat missing samples and nulls as unknown. Check `truncated` when requesting historical incidents and monitor results. `DELETE /servers/{id}` removes the registration while retaining the source monitor.
 
 ## Create a tunnel on both nodes
 
@@ -176,6 +176,6 @@ socket.onmessage = ({data}) => {
 };
 ```
 
-`system` requires `monitoring:read`. Add `tunnels:read` for `checks`, `alerts` or `activity`. A `speed:JOB_ID` subscription requires `speed:read`. Send `unsubscribe` with the same topic list to stop. Expect `subscribed` with the current topics, `event` messages with `topic`, Unix timestamp `at` and `data`, and `error` messages with `code`. Respond to protocol pings. Reconnect with increasing delays, restore subscriptions and reload history after gaps. See the [event protocol](realtime.md).
+`system` requires `monitoring:read`. Agent refresh notifications use `agents` with `servers:read`. Add `tunnels:read` for `checks`, `alerts` or `activity`. A `speed:JOB_ID` subscription requires `speed:read`. Send `unsubscribe` with the same topic list to stop. Expect `subscribed` with the current topics, `event` messages with `topic`, Unix timestamp `at` and `data`, and `error` messages with `code`. Respond to protocol pings. Reconnect with increasing delays, restore subscriptions and reload history after gaps. See the [event protocol](realtime.md).
 
 Read `GET /alerts` and `GET /incidents`. Review shared ESP causes and affected check IDs before changing a tunnel. Inspect the threshold with `GET /alerts/rules`, then change it with `PATCH /alerts/rules` and `{"telegram_failure_threshold":3}`. Configure the bot under Notifications. Use `POST /notifications/test` with `{"mode":"bot"}` for a credentials check. The `delivery` mode sends a real message to the configured recipients.

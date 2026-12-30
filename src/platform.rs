@@ -332,6 +332,17 @@ server {{
     ssl_certificate {cert_path};
     ssl_certificate_key {key_path};
 
+    location = /api/v1/events {{
+        proxy_pass http://127.0.0.1:{port};
+        proxy_http_version 1.1;
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection \"upgrade\";
+        proxy_read_timeout 75s;
+        proxy_buffering off;
+    }}
+
     location / {{
         proxy_pass http://127.0.0.1:{port};
         proxy_set_header Host $host;
@@ -1099,7 +1110,7 @@ fn parse_socket_port(address: &str) -> u16 {
         .unwrap_or(0)
 }
 
-fn read_cpu_times() -> Result<CpuTimes, String> {
+pub(crate) fn read_cpu_times() -> Result<CpuTimes, String> {
     let stat = fs::read_to_string("/proc/stat")
         .map_err(|error| format!("failed to read /proc/stat: {error}"))?;
     let first = stat.lines().next().unwrap_or("");
@@ -1114,7 +1125,7 @@ fn read_cpu_times() -> Result<CpuTimes, String> {
     Ok(CpuTimes { idle, total })
 }
 
-fn read_meminfo() -> Result<(u64, u64, u64, u64), String> {
+pub(crate) fn read_meminfo() -> Result<(u64, u64, u64, u64), String> {
     let content = fs::read_to_string("/proc/meminfo")
         .map_err(|error| format!("failed to read /proc/meminfo: {error}"))?;
     let mut map = BTreeMap::new();
