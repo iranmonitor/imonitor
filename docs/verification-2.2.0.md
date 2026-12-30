@@ -34,9 +34,56 @@ iputils 20240905 and SQLite 3.49.2. No debug test executable is in the package.
 | Events | Three Node tests passed for sharing, reconnect and fallback. A live client saw 401 without credentials, 403 for foreign origin, 101 when authorized, system/check/alert/activity events, scoped agent subscription, live and final GRE speed events, pong, unsubscribe, reauthorization and close 1008 after revocation. |
 | Browser | Chromium ran at 1440 × 1000, 820 × 1180 and 390 × 844. English and Persian pages, both themes, navigation, charts, modal tests, wizard save and bound GRE probe, deletion, backup picker, direct comparison, JSON export, cancel, API request and socket restoration passed. The run reported zero page or console issues and no horizontal page overflow. Ten baseline and twenty candidate captures are supplied. |
 | Installer | 25 fixture checks plus the banner passed. Coverage includes fresh and generated passwords, 2.1.0, 1.2.2, original and custom paths, OpenRC, mirrors, local pinned assets, all five version gates, corrupt files, missing dependencies and rollback. Package and service commands in these fixtures were simulated. |
-| Migration | Two real candidate startups against a synthetic 2.1.0 database using the prior ESP checkout passed. Administrator login, valid old cookie, session hashing, disabled observation-only ESP definition and secrets, history, file mode, API and HTML redaction, database integrity, shutdown and the prior backup all passed. |
+| Migration | Two startup cycles passed for each of two synthetic databases. One came from the exact v2.1.0 tag at `f5455db` and the other from the prior ESP checkout. Administrator login, valid old cookie, session hashing, disabled observation-only ESP definition and secrets, history, file mode, API and HTML redaction, database integrity, shutdown and the prior backup all passed. |
 | OpenRC | The generated service and runlevel links, runtime and executable persisted on a private 24 MiB ext4 disk. OpenRC 0.62.6 started the candidate automatically after a real guest reboot. Both boots passed login, local HTTP, scheduled TCP checks, stop and SQLite integrity. A prior successful snapshot remained and a new one appeared. Minimal-guest warnings concerned unused device services, the uucp group and empty fstab. |
 | Packaging | Candidate manifest pin, ZIP checksums, extracted version and provisioning scripts passed in Linux. The repository packaging script also built and checked its own release layout including alias ZIPs. Its node and helper payloads matched the candidate byte for byte. The private download contains only versioned ZIPs. |
+
+## Repeating the service checks
+
+Choose [OpenRC](../tests/openrc-reboot.sh) or [systemd](../tests/systemd-reboot.sh)
+for a disposable guest that has only a loopback interface. Use a fresh,
+private disk, a clean installation path and the kernel parameter
+`imonitor_disposable=1`. Retain the service and runlevel directories and
+`/opt` on the disk. After the default runlevel or multi-user target is
+reached, run the matching script as root on each boot. For example, from
+the source directory on a systemd guest with the extracted node in `/qa`:
+
+```bash
+IMONITOR_ACCEPT_DISPOSABLE=1 bash tests/systemd-reboot.sh ./install.sh /qa/imonitor
+```
+
+Only after a successful first run, reboot the disposable guest and repeat
+the same command. Keep the fixture files private. The scripts use an
+ephemeral test password and a synthetic database. Destroy the guest and its
+storage after verifying both boots.
+
+## systemd service and reboot
+
+The [systemd smoke test](../tests/systemd-reboot.sh) passed on both boots of
+a disposable, loopback-only x86-64 QEMU guest with 512 MiB of RAM and two
+virtual CPUs. Debian 13 systemd 257.13-1~deb13u1 ran as PID 1 on Linux
+6.12.123-0-virt in a minimal initramfs with custom targets and Alpine tools.
+A private 24 MiB ext4 disk retained `/opt` and `/etc/systemd/system`. No
+host directories or external network interfaces were attached.
+
+The first boot used the candidate installer's binary installation, unit
+generation and startup verification functions with the optimized node.
+After a clean stop, unmount and guest reboot, systemd launched iMonitor
+automatically through the persisted multi-user target link. The test
+confirmed a different boot ID, the original successful TCP sample and
+a new one. Both boots passed local HTTP access, unauthenticated rejection,
+password login, authorized identity, saved settings, database mode 0600,
+listener closure after service stop and SQLite integrity checks.
+
+The manager reported `CPUWeight=80`, `TasksMax=512`, `LimitNOFILE=16384`,
+`MemoryHigh=319668224`, private temporary storage, protected home directories
+and `ProtectSystem=full`. Peak service memory was 19.7 MiB and 24.2 MiB in
+these short runs. The guest logged missing optional kernel modules, an
+unmerged-bin layout, unavailable BPF LSM support, a private unit-file mode
+and broken pipes during password generation and loopback probes. These did
+not prevent the checks from succeeding. This verifies the generated service
+and persistence. A full distribution installation and load test remain
+separate release gates.
 
 ## ESP release requirement
 
@@ -44,8 +91,8 @@ The [watchdog procedure](esp-watchdog.md) and [fixture](../tests/fixtures/esp-RE
 document the recovery rules and the earlier two-boot run. The final node test
 binary repeated the full two-boot IPv4 suite. Both boots reloaded a persistent
 BusyBox ifupdown profile. The profile was in the immutable guest image and the
-synthetic peers were recreated on each boot. The installed OpenRC persistence
-test was separate. No raw XFRM state was recorded in the supplied report.
+synthetic peers were recreated on each boot. The systemd and OpenRC persistence
+tests ran separately. No raw XFRM state was recorded in the supplied report.
 
 | Trial | Boot 1, ms | Boot 2, ms | IP writes per trial |
 | --- | ---: | ---: | ---: |
@@ -101,8 +148,8 @@ directional protected traffic.
 ## Remaining release gates
 
 - Validate the intended GNU/Linux release artifacts on the deployment
-  distribution. The private build is static musl. Real systemd boot,
-  distribution-specific package installation, production TLS proxying,
+  distribution. The private build is static musl. Full distribution installs,
+  package upgrades, production TLS proxying,
   NIC offload and the full OS matrix remain unverified.
 - Run sustained comparisons on an isolated two-host network for each chosen
   protocol and profile. CPU, memory, latency, jitter, loss and failover under
