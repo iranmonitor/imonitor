@@ -42,19 +42,6 @@
   const analyticsExportPdf = document.getElementById('analyticsExportPdf');
   const analyticsExportXlsx = document.getElementById('analyticsExportXlsx');
   const tunnelDiagModal = document.getElementById('tunnelDiagnosticsModal');
-  const tunnelDiagTitle = document.getElementById('tunnelDiagTitle');
-  const tunnelDiagSubtitle = document.getElementById('tunnelDiagSubtitle');
-  const tunnelDiagRun = document.getElementById('tunnelDiagRun');
-  const tunnelDiagMeta = document.getElementById('tunnelDiagMeta');
-  const tunnelDiagPingGauge = document.getElementById('tunnelDiagPingGauge');
-  const tunnelDiagPingText = document.getElementById('tunnelDiagPingText');
-  const tunnelDiagPingRaw = document.getElementById('tunnelDiagPingRaw');
-  const tunnelDiagUploadGauge = document.getElementById('tunnelDiagUploadGauge');
-  const tunnelDiagUploadText = document.getElementById('tunnelDiagUploadText');
-  const tunnelDiagUploadRaw = document.getElementById('tunnelDiagUploadRaw');
-  const tunnelDiagDownloadGauge = document.getElementById('tunnelDiagDownloadGauge');
-  const tunnelDiagDownloadText = document.getElementById('tunnelDiagDownloadText');
-  const tunnelDiagDownloadRaw = document.getElementById('tunnelDiagDownloadRaw');
   // Fixed dialogs must escape cards with transforms/backdrop filters that form containing blocks.
   const dialogState = new WeakMap();
   let activeDialog = null;
@@ -120,13 +107,6 @@
     minUnix: 0,
     maxUnix: 0
   };
-  const tunnelDiagState = {
-    checkId: '',
-    label: '',
-    jobId: '',
-    pollHandle: null,
-    pollInFlight: false
-  };
   let livePanelInFlight = false;
 
   const slugify = (value) => value
@@ -176,6 +156,8 @@
       tun: 'tun',
       ssh: 'tun',
       reverse_ssh: 'tun',
+      gretap: 'gtap', vxlan: 'vx', geneve: 'gnv',
+      openvpn: 'ovpn', fastd: 'fast', nebula: 'neb', tinc: 'tinc', yggdrasil: 'ygg',
       wireguard: 'wg'
     };
     const prefix = prefixes[protocol];
@@ -328,6 +310,11 @@
   const resetMonitorEditor = () => {
     if (monitorForm) {
       monitorForm.reset();
+      monitorForm.querySelector('[data-saved-credentials]')?.remove();
+      monitorForm.querySelectorAll('[data-prior-placeholder]').forEach(field => {
+        field.placeholder = field.dataset.priorPlaceholder;
+        delete field.dataset.priorPlaceholder;
+      });
     }
     if (originalCheckIdInput) {
       originalCheckIdInput.value = '';
@@ -518,6 +505,7 @@
     if (originalCheckIdInput) {
       originalCheckIdInput.value = definition.id || '';
     }
+    if (kind === 'tunnel') idManuallyEdited = true;
     setBooleanValue('enabled', button.dataset.editEnabled === '1');
     setBooleanValue('public_visible', button.dataset.editPublic === '1');
     setInputValue('ip_version', definition.ip_version || 'any');
@@ -530,6 +518,27 @@
     updateBuilder();
     setMonitorBuilderView('advanced');
 
+    const stored = Array.isArray(definition.stored_secrets) ? definition.stored_secrets : [];
+    if (kind !== 'tunnel' && stored.length && monitorForm) {
+      const fa = document.documentElement.lang === 'fa';
+      const notice = document.createElement('label');
+      notice.dataset.savedCredentials = '';
+      notice.className = 'choice-chip';
+      const clear = document.createElement('input');
+      clear.type = 'checkbox';
+      clear.name = 'forget_monitor_credentials';
+      clear.value = '1';
+      notice.append(clear, document.createTextNode(fa
+        ? 'حذف مقادیر محافظت‌شده‌ای که خالی گذاشته‌اید'
+        : 'Remove saved protected values for fields left blank'));
+      monitorForm.querySelector('.builder-mode-bar')?.after(notice);
+      for (const field of monitorForm.querySelectorAll('input, textarea')) {
+        const name = field.name === 'udp_payload' ? 'payload' : field.name.replace(/^simple_/, '');
+        if (!stored.includes(name)) continue;
+        field.dataset.priorPlaceholder = field.placeholder;
+        field.placeholder = fa ? 'برای حفظ مقدار ذخیره‌شده خالی بگذارید' : 'Leave blank to keep saved value';
+      }
+    }
     switch (kind) {
       case 'icmp':
         setInputValue('target', definition.target);
@@ -566,7 +575,7 @@
         setInputValue('tls_server_name', definition.tls_server_name || '');
         setInputValue('port', definition.port || '');
         setInputValue('method', definition.method || 'GET');
-        setInputValue('path', definition.path || '/');
+        setInputValue('path', stored.includes('path') ? '' : definition.path || '/');
         setInputValue('expected_status', joinNumberList(definition.expected_status));
         setInputValue('body_contains', definition.body_contains || '');
         setInputValue('headers', headersToTextarea(definition.headers));
@@ -605,6 +614,7 @@
         setInputValue('tunnel_key', definition.tunnel_key || '');
         setInputValue('esp_key_derivation', definition.esp_key_derivation || 'legacy');
         setInputValue('esp_cipher', definition.esp_cipher || 'legacy_aes_gcm');
+        setBooleanValue('require_bidirectional_traffic', Boolean(definition.require_bidirectional_traffic));
         setBooleanValue('esp_watchdog', definition.esp_watchdog !== false);
         if (monitorForm) monitorForm.dataset.savedEspCipher = definition.protocol === 'esp' ? (definition.esp_cipher || 'legacy_aes_gcm') : '';
         setInputValue('speedtest_token', definition.speedtest_token || '');
@@ -672,7 +682,7 @@
         break;
     }
 
-    monitorForm.dispatchEvent(new Event('imonitor:edit'));
+    monitorForm.dispatchEvent(new CustomEvent('imonitor:edit', { detail: { stored: definition.stored_secrets || [] } }));
     monitorForm.scrollIntoView({ behavior: 'smooth', block: 'start' });
   };
 
@@ -696,256 +706,15 @@
     return '#22c55e';
   };
 
-  const formatMaybeMs = (value, digits = 1) => value != null && value !== ''
-    ? `${Number(value).toFixed(digits)} ms`
-    : '-';
-
-  const formatMaybePercent = (value) => value != null && value !== ''
-    ? `${Number(value).toFixed(1)}%`
-    : '-';
-
-  const formatMaybeMbps = (value) => value != null && value !== ''
-    ? `${Number(value).toFixed(1)}`
-    : '-';
-
-  const clamp = (value, min, max) => Math.min(max, Math.max(min, value));
-
-  const speedGaugeCeiling = (value) => {
-    const numeric = Number(value || 0);
-    if (!Number.isFinite(numeric) || numeric <= 0) return 100;
-    if (numeric <= 100) return 100;
-    if (numeric <= 250) return 250;
-    if (numeric <= 500) return 500;
-    if (numeric <= 1000) return 1000;
-    return Math.ceil(numeric / 250) * 250;
-  };
-
-  const setTunnelGauge = (element, ratio, tone) => {
-    if (!element) return;
-    element.style.setProperty('--ratio', String(clamp(Number(ratio || 0), 0, 1)));
-    element.dataset.tone = tone || 'idle';
-  };
-
-  const renderTunnelDiagMeta = (payload) => {
-    if (!tunnelDiagMeta) return;
-    const cards = [
-      ['Interface', payload.interface || '-'],
-      ['Inner Probe', payload.inner_probe || '-'],
-      ['Bind IP', payload.bind_ip || '-'],
-      ['Progress', `${payload.elapsed_seconds || 0} / ${payload.total_seconds || 10} s`]
-    ];
-    tunnelDiagMeta.innerHTML = cards.map(([label, value]) => `
-      <article class="analytics-stat-card">
-        <span>${escapeHtml(label)}</span>
-        <strong>${escapeHtml(value)}</strong>
-      </article>
-    `).join('');
-  };
-
-  const renderTunnelDiagResult = (elements, result, options) => {
-    if (!elements) return;
-    const summary = result || {};
-    if (summary.loading || summary.phase === 'pending') {
-      if (elements.text) elements.text.textContent = '...';
-      if (elements.raw) elements.raw.textContent = '-';
-      setTunnelGauge(elements.gauge, 0.08, 'loading');
-      return;
-    }
-    if (summary.error) {
-      if (elements.text) elements.text.textContent = '-';
-      if (elements.raw) elements.raw.textContent = summary.raw_output || '-';
-      setTunnelGauge(elements.gauge, 0, 'error');
-      return;
-    }
-
-    if (options.kind === 'ping') {
-      if (elements.text) {
-        elements.text.textContent = summary.avg_latency_ms != null
-          ? Number(summary.avg_latency_ms).toFixed(1)
-          : '-';
-      }
-      const pingValue = Number(summary.avg_latency_ms || 0);
-      const tone = summary.phase === 'running'
-        ? 'loading'
-        : (Number(summary.packet_loss_percent || 0) > 0 ? 'warn' : 'success');
-      setTunnelGauge(elements.gauge, pingValue / 250, tone);
-    } else {
-      const displayMbps = summary.phase === 'completed'
-        ? (summary.avg_mbps ?? summary.current_mbps)
-        : (summary.current_mbps ?? summary.avg_mbps);
-      if (elements.text) {
-        elements.text.textContent = formatMaybeMbps(displayMbps);
-      }
-      const ceiling = speedGaugeCeiling(displayMbps);
-      const tone = summary.phase === 'running' ? 'loading' : 'success';
-      setTunnelGauge(elements.gauge, Number(displayMbps || 0) / ceiling, tone);
-    }
-    if (elements.raw) elements.raw.textContent = summary.raw_output || '-';
-  };
-
-  const stopTunnelDiagPolling = () => {
-    if (tunnelDiagState.pollHandle) {
-      window.clearTimeout(tunnelDiagState.pollHandle);
-      tunnelDiagState.pollHandle = null;
-    }
-    tunnelDiagState.pollInFlight = false;
-  };
-
-  const scheduleTunnelDiagPoll = (delayMs = 1000) => {
-    if (!tunnelDiagState.jobId) return;
-    if (tunnelDiagState.pollHandle) {
-      window.clearTimeout(tunnelDiagState.pollHandle);
-    }
-    tunnelDiagState.pollHandle = window.setTimeout(() => {
-      tunnelDiagState.pollHandle = null;
-      fetchTunnelDiagnosticsProgress();
-    }, delayMs);
-  };
-
-  const applyTunnelDiagPayload = (payload) => {
-    if (tunnelDiagTitle) tunnelDiagTitle.textContent = payload.label || tunnelDiagState.label || tunnelDiagState.checkId;
-    if (tunnelDiagSubtitle) {
-      const subtitleBits = [payload.check_id || tunnelDiagState.checkId];
-      if (payload.inner_probe) subtitleBits.push(payload.inner_probe);
-      subtitleBits.push(`${payload.elapsed_seconds || 0} / ${payload.total_seconds || 10} s`);
-      tunnelDiagSubtitle.textContent = subtitleBits.join(' • ');
-    }
-    renderTunnelDiagMeta(payload);
-    renderTunnelDiagResult(
-      { text: tunnelDiagPingText, raw: tunnelDiagPingRaw, gauge: tunnelDiagPingGauge },
-      payload.ping,
-      { kind: 'ping' }
-    );
-    renderTunnelDiagResult(
-      { text: tunnelDiagUploadText, raw: tunnelDiagUploadRaw, gauge: tunnelDiagUploadGauge },
-      payload.upload,
-      { kind: 'native' }
-    );
-    renderTunnelDiagResult(
-      { text: tunnelDiagDownloadText, raw: tunnelDiagDownloadRaw, gauge: tunnelDiagDownloadGauge },
-      payload.download,
-      { kind: 'native' }
-    );
-  };
-
-  const fetchTunnelDiagnosticsProgress = async () => {
-    if (!tunnelDiagState.jobId || tunnelDiagState.pollInFlight) return;
-    tunnelDiagState.pollInFlight = true;
-    try {
-      const params = new URLSearchParams({ job_id: tunnelDiagState.jobId });
-      const response = await fetch(`/admin/monitors/tunnel-diagnostics.json?${params.toString()}`, {
-        credentials: 'same-origin',
-        headers: { 'X-Requested-With': 'fetch' }
-      });
-      const payload = await response.json();
-      if (!response.ok) {
-        throw new Error(payload && payload.error ? payload.error : String(response.status));
-      }
-      applyTunnelDiagPayload(payload);
-      const finished = payload.status && payload.status !== 'running';
-      if (finished) {
-        stopTunnelDiagPolling();
-        if (tunnelDiagRun) tunnelDiagRun.disabled = false;
-      } else {
-        scheduleTunnelDiagPoll(1000);
-      }
-    } catch (error) {
-      stopTunnelDiagPolling();
-      const message = error && error.message ? error.message : '@@tunnel_diag_error@@';
-      if (tunnelDiagMeta) tunnelDiagMeta.innerHTML = '';
-      renderTunnelDiagResult(
-        { text: tunnelDiagPingText, raw: tunnelDiagPingRaw, gauge: tunnelDiagPingGauge },
-        { error: message, raw_output: '-' },
-        { kind: 'ping' }
-      );
-      renderTunnelDiagResult(
-        { text: tunnelDiagUploadText, raw: tunnelDiagUploadRaw, gauge: tunnelDiagUploadGauge },
-        { error: message, raw_output: '-' },
-        { kind: 'native' }
-      );
-      renderTunnelDiagResult(
-        { text: tunnelDiagDownloadText, raw: tunnelDiagDownloadRaw, gauge: tunnelDiagDownloadGauge },
-        { error: message, raw_output: '-' },
-        { kind: 'native' }
-      );
-      if (tunnelDiagRun) tunnelDiagRun.disabled = false;
-    } finally {
-      tunnelDiagState.pollInFlight = false;
-    }
-  };
-
-  const startTunnelDiagnostics = async () => {
-    if (!tunnelDiagState.checkId) return;
-    stopTunnelDiagPolling();
-    tunnelDiagState.jobId = '';
-    if (tunnelDiagRun) tunnelDiagRun.disabled = true;
-    renderTunnelDiagResult(
-      { text: tunnelDiagPingText, raw: tunnelDiagPingRaw, gauge: tunnelDiagPingGauge },
-      { loading: true },
-      { kind: 'ping' }
-    );
-    renderTunnelDiagResult(
-      { text: tunnelDiagUploadText, raw: tunnelDiagUploadRaw, gauge: tunnelDiagUploadGauge },
-      { loading: true },
-      { kind: 'native' }
-    );
-    renderTunnelDiagResult(
-      { text: tunnelDiagDownloadText, raw: tunnelDiagDownloadRaw, gauge: tunnelDiagDownloadGauge },
-      { loading: true },
-      { kind: 'native' }
-    );
-    try {
-      const body = new URLSearchParams({ check_id: tunnelDiagState.checkId });
-      const response = await fetch('/admin/monitors/tunnel-diagnostics/start', {
-        method: 'POST',
-        credentials: 'same-origin',
-        headers: {
-          'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
-          'X-Requested-With': 'fetch'
-        },
-        body: body.toString()
-      });
-      const payload = await response.json();
-      if (!response.ok) {
-        throw new Error(payload && payload.error ? payload.error : String(response.status));
-      }
-      tunnelDiagState.jobId = payload.job_id || '';
-      applyTunnelDiagPayload(payload);
-      scheduleTunnelDiagPoll(150);
-    } catch (error) {
-      const message = error && error.message ? error.message : '@@tunnel_diag_error@@';
-      if (tunnelDiagMeta) tunnelDiagMeta.innerHTML = '';
-      renderTunnelDiagResult(
-        { text: tunnelDiagPingText, raw: tunnelDiagPingRaw, gauge: tunnelDiagPingGauge },
-        { error: message, raw_output: '-' },
-        { kind: 'ping' }
-      );
-      renderTunnelDiagResult(
-        { text: tunnelDiagUploadText, raw: tunnelDiagUploadRaw, gauge: tunnelDiagUploadGauge },
-        { error: message, raw_output: '-' },
-        { kind: 'native' }
-      );
-      renderTunnelDiagResult(
-        { text: tunnelDiagDownloadText, raw: tunnelDiagDownloadRaw, gauge: tunnelDiagDownloadGauge },
-        { error: message, raw_output: '-' },
-        { kind: 'native' }
-      );
-      if (tunnelDiagRun) tunnelDiagRun.disabled = false;
-    }
-  };
-
   const openTunnelDiagnosticsModal = (button) => {
-    if (!tunnelDiagModal) return;
-    tunnelDiagState.checkId = button.dataset.checkId || '';
-    tunnelDiagState.label = button.dataset.checkLabel || tunnelDiagState.checkId;
+    if (!tunnelDiagModal || !tunnelDiagModal.hidden) return;
     showDialog(tunnelDiagModal, button);
-    startTunnelDiagnostics();
+    tunnelDiagModal.dispatchEvent(new CustomEvent('speed:open', { detail: button.dataset.checkId }));
   };
 
   const closeTunnelDiagnosticsModal = () => {
     if (!tunnelDiagModal) return;
-    stopTunnelDiagPolling();
-    tunnelDiagState.jobId = '';
+    tunnelDiagModal.dispatchEvent(new Event('speed:close'));
     hideDialog(tunnelDiagModal);
   };
 
@@ -1369,12 +1138,6 @@
     });
   }
 
-  if (tunnelDiagRun) {
-    tunnelDiagRun.addEventListener('click', () => {
-      startTunnelDiagnostics();
-    });
-  }
-
   document.addEventListener('keydown', (event) => {
     if (event.key === 'Escape' && analyticsModal && !analyticsModal.hidden) {
       closeAnalyticsModal();
@@ -1412,7 +1175,14 @@
   };
 
   if (livePanel) {
-    refreshLivePanel();
-    window.setInterval(refreshLivePanel, 5000);
+    if (window.iMonitorLive) {
+      const language = document.documentElement.lang === 'fa' ? 'fa' : 'en';
+      window.iMonitorLive.subscribe('system:' + language, html => {
+        livePanel.innerHTML = html;
+      }, refreshLivePanel);
+    } else {
+      refreshLivePanel();
+      window.setInterval(refreshLivePanel, 5000);
+    }
   }
 })();

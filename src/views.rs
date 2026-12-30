@@ -33,9 +33,28 @@ fn render_tunnel_protocol_options(_lang: UiLanguage) -> String {
       ("gretap", "GRETAP · kernel Ethernet tunnel"), ("vxlan", "VXLAN · kernel UDP overlay"), ("geneve", "GENEVE · kernel UDP overlay"),
       ("l2tp", "L2TPv3"), ("esp", "ESP / XFRM · encrypted IPsec"),
       ("tun", "TUN · TCP / UDP / ICMP"), ("ssh", "SSH TUN"),
-      ("reverse_ssh", "Reverse SSH TUN"), ("wireguard", "WireGuard · encrypted UDP") ]
+      ("reverse_ssh", "Reverse SSH TUN"), ("wireguard", "WireGuard · encrypted UDP"),
+      ("openvpn", "OpenVPN · TLS"), ("fastd", "fastd"), ("nebula", "Nebula"),
+      ("tinc", "tinc · SPTPS"), ("yggdrasil", "Yggdrasil · IPv6") ]
     .into_iter().map(|(value, label)| format!(r#"<option value="{value}">{label}</option>"#))
     .collect::<Vec<_>>().join("")
+}
+
+// Localize just the built-in copy. Administrator-supplied branding is literal.
+fn brand_title(branding: &PublicBranding, lang: UiLanguage) -> &str {
+    match branding.title.as_str() {
+        "وضعیت شبکه ایران مانیتور" => copy(lang, "وضعیت شبکه ایران مانیتور", "iMonitor"),
+        title => title,
+    }
+}
+
+fn brand_subtitle(branding: &PublicBranding, lang: UiLanguage) -> &str {
+    match branding.subtitle.as_str() {
+        "نمای زنده از وضعیت سرویس‌ها و سلامت شبکه" => copy(
+            lang, "نمای زنده از وضعیت سرویس‌ها و سلامت شبکه", "Live service status and network health",
+        ),
+        subtitle => subtitle,
+    }
 }
 
 pub fn render_admin_login(
@@ -45,47 +64,60 @@ pub fn render_admin_login(
 ) -> String {
     let body = format!(
         r#"
-<section class="auth-shell fade-up">
-  <div class="auth-card">
-    <div class="brand-line brand-line--large">
-      {logo}
-      <div>
-        <h1>{title}</h1>
-        <p>{subtitle}</p>
-      </div>
+<section class="auth-shell">
+  <div class="auth-card fade-up">
+    <div class="auth-brand">
+      <div class="brand-line brand-line--large">{logo}<h1>{title}</h1></div>
+      <p>{subtitle}</p>
+      <svg aria-hidden="true" class="auth-network" viewBox="0 0 296 160" fill="none" stroke="currentColor" stroke-width="1.6">
+        <path d="M-2 120H32L87 65H232L275 22H300M0 45H54L110 101H209L272 164M16 162L94 84H217L276 143H300M0 9L37 46H121L164 89H300" opacity=".3"/>
+        <path d="M0 98H48L102 44H192L247 99H300" stroke="var(--auth-accent)"/>
+        <path d="M0 73H48L104 129H192L247 74H300"/>
+        <g fill="var(--auth-bg)" stroke-width="3">
+          <circle cx="48" cy="98" r="5" stroke="var(--auth-accent)"/>
+          <circle cx="102" cy="44" r="5" stroke="var(--auth-accent)"/>
+          <circle cx="192" cy="44" r="5" stroke="var(--auth-accent)"/>
+          <circle cx="247" cy="99" r="5" stroke="var(--auth-accent)"/>
+          <circle cx="48" cy="73" r="5"/><circle cx="104" cy="129" r="5"/>
+          <circle cx="192" cy="129" r="5"/><circle cx="247" cy="74" r="5"/>
+        </g>
+      </svg>
     </div>
-    <div class="section-divider"></div>
+    <div class="auth-fields">
     <h2>{login_title}</h2>
     <p class="muted">{hint}</p>
     {error_html}
     <form method="post" action="/admin/login" class="stack-form">
       <div>
-        <label>{username_label}</label>
-        <input type="text" name="username" autocomplete="username" required>
+        <label for="login-user">{username_label}</label>
+        <input type="text" id="login-user" name="username" autocomplete="username" autocapitalize="off" spellcheck="false" required>
       </div>
       <div>
-        <label>{password_label}</label>
-        <input type="password" name="password" autocomplete="current-password" required>
+        <label for="login-password">{password_label}</label>
+        <input type="password" id="login-password" name="password" autocomplete="current-password" required>
       </div>
       <button type="submit">{login_button}</button>
     </form>
     <div class="lang-links">
-      <a href="/admin/login?lang=fa">فارسی</a>
-      <a href="/admin/login?lang=en">English</a>
+      <a href="/admin/login?lang=fa" lang="fa">فارسی</a>
+      <a href="/admin/login?lang=en" lang="en">English</a>
+      {theme}
+    </div>
     </div>
   </div>
 </section>
 "#,
-        logo = render_logo(&branding.logo_url, &branding.title),
-        title = html_escape(&branding.title),
-        subtitle = html_escape(&branding.subtitle),
+        logo = render_logo(&branding.logo_url, brand_title(branding, lang)),
+        title = html_escape(brand_title(branding, lang)),
+        subtitle = html_escape(brand_subtitle(branding, lang)),
         login_title = t(lang, "admin_login"),
+        theme = render_theme_switch(lang),
         username_label = t(lang, "username"),
         password_label = t(lang, "password"),
         login_button = t(lang, "sign_in"),
         hint = t(lang, "login_hint"),
         error_html = error
-            .map(|message| format!(r#"<div class="alert alert--danger">{}</div>"#, html_escape(message)))
+            .map(|message| format!(r#"<div class="alert alert--danger" role="alert">{}</div>"#, html_escape(message)))
             .unwrap_or_default(),
     );
     render_layout(branding, lang, t(lang, "admin_panel"), body, true)
@@ -127,13 +159,14 @@ pub fn render_admin_dashboard(
         &data.host_ip_inventory,
     );
     let theme_preset_selector = render_theme_preset_selector(&data.settings, lang);
-    let dashboard_script = render_admin_dashboard_script(lang);
+    let dashboard_script = render_admin_dashboard_script(lang, section);
     let page_content = match section {
         AdminSection::Overview => render_admin_overview_section(data, lang, &metrics_html),
         AdminSection::ServerHealth => render_admin_server_health_section(data, lang),
         AdminSection::Monitors => render_admin_checks_section(data, lang, &monitor_builder, section),
         AdminSection::Tunnels => render_admin_checks_section(data, lang, &render_tunnel_builder(data, lang), section),
         AdminSection::Guide => render_admin_guide_section(lang),
+        AdminSection::Api => include_str!("ui/api-docs.html").to_string(),
         AdminSection::Folders => render_admin_folders_section(data, lang),
         AdminSection::Notifications => render_admin_notifications_section(data, lang),
         AdminSection::Backups => render_admin_backups_section(data, lang),
@@ -148,40 +181,37 @@ pub fn render_admin_dashboard(
 
     let body = format!(
         r##"
-<section class="admin-shell fade-up" dir="ltr" data-workspace-section="{section_key}" data-account="{account}">
-  <aside class="card admin-sidebar" dir="{content_dir}">
+<a class="skip-main" href="#section-title">{skip}</a>
+<section class="admin-shell" dir="{content_dir}" data-workspace-section="{section_key}" data-account="{account}">
+  <div class="nav-backdrop" aria-hidden="true" hidden></div>
+  <aside class="admin-sidebar" aria-label="{workspace_label}" id="workspace-nav">
     <div class="admin-sidebar__brand">
-      <div class="brand-line brand-line--large">
-        {logo}
-        <div>
-          <h1>{app_name}</h1>
-          <div class="admin-release-bar">
-            <span class="pill {release_class}">v{current_release}</span>
-            <span class="table-secondary">{release_text}</span>
-          </div>
-          <form method="post" action="/admin/self-update" class="admin-release-update">
-            <input type="hidden" name="return_to" value="{return_to}">
-            <button type="submit" class="ghost {release_button_class}">{update_label}</button>
-          </form>
-        </div>
-      </div>
-    </div>
-    <div class="admin-sidebar__meta">
-      <span class="pill pill--soft">{free_label}</span>
-      <a class="ghost ghost--subtle" href="/?lang={lang_code}" target="_blank" rel="noopener">{public_status}</a>
+      <a class="brand-line" href="{overview_href}" aria-label="{app_name}">{logo}<h1>{app_name}</h1></a>
+      <button type="button" class="ghost shell-icon" data-close-nav aria-label="{close_nav}" hidden>{close_icon}</button>
     </div>
     <nav class="admin-sidebar__nav">
       {section_nav}
     </nav>
     <div class="admin-sidebar__footer">
-      <a class="ghost ghost--subtle" href="{public_fa_href}">فارسی</a>
-      <a class="ghost ghost--subtle" href="{public_en_href}">English</a>
+      <a class="admin-sidebar__link" href="/?lang={lang_code}" title="{public_status}" target="_blank" rel="noopener">{external_icon}<span>{public_status}</span></a>
+      <div class="admin-release-bar">
+        <span class="pill {release_class}" dir="ltr" title="{release_text}">v{current_release}</span>
+        <form method="post" action="/admin/self-update" class="admin-release-update">
+          <input type="hidden" name="return_to" value="{return_to}">
+          <button type="submit" class="ghost {release_button_class}" title="{release_text}">{update_label}</button>
+        </form>
+      </div>
+      <div class="shell-account">
+        <span class="shell-avatar" aria-hidden="true">{initial}</span>
+        <strong dir="auto" title="{account}">{account}</strong>
+        <a class="ghost shell-icon" href="/admin/logout" title="{logout_label}" aria-label="{logout_label}">{logout_icon}</a>
+      </div>
     </div>
   </aside>
   <div class="admin-main" dir="{content_dir}">
+    {workspace_header}
     {flash_html}
     {warning_html}
-    <header class="workspace-topbar"><div><span class="eyebrow">{workspace_label}</span><h2>{section_title}</h2></div><div class="workspace-topbar__actions"><a class="ghost ghost--subtle" href="{language_href}">{language_label}</a><button class="ghost ghost--subtle" type="button" data-start-tour>{guide_button}</button><a class="ghost ghost--subtle" href="/admin/logout">{logout_label}</a></div></header>
     {page_content}
     {admin_ad}
   </div>
@@ -190,6 +220,13 @@ pub fn render_admin_dashboard(
 "##,
         section_key = admin_section_key(section),
         account = html_escape(&data.admin_username),
+        initial = html_escape(&data.admin_username.chars().next().unwrap_or('•').to_uppercase().to_string()),
+        skip = copy(lang, "رفتن به محتوای اصلی", "Skip to content"),
+        overview_href = admin_section_href(AdminSection::Overview, lang),
+        close_nav = copy(lang, "بستن فهرست", "Close navigation"),
+        close_icon = shell_icon("M6 6l12 12M6 18 18 6"),
+        external_icon = shell_icon("M12 5H5v14h14v-7M14 3h7v7M11 13 21 3"),
+        logout_icon = shell_icon("M10 4H4v16h6M9 12h12M16 7l5 5-5 5"),
         logo = logo,
         app_name = html_escape(&data.settings.app_name),
         current_release = html_escape(&data.current_release_version),
@@ -208,20 +245,14 @@ pub fn render_admin_dashboard(
         ),
         update_label = html_escape(copy(lang, "به‌روزرسانی", "Update")),
         return_to = html_escape(&admin_section_href(section, lang)),
-        free_label = copy(lang,"رایگان برای همه","Free for everyone"),
         lang_code = lang.as_str(),
         content_dir = if lang.is_rtl() { "rtl" } else { "ltr" },
         public_status = t(lang, "public_status"),
-        public_fa_href = html_escape(&admin_section_href(section, UiLanguage::Fa)),
-        public_en_href = html_escape(&admin_section_href(section, UiLanguage::En)),
         flash_html = flash_html,
         warning_html = warning_html,
         section_nav = render_admin_sidebar_nav(section, lang),
         workspace_label = copy(lang,"فضای مدیریت","YOUR WORKSPACE"),
-        section_title = admin_section_label(section,lang),
-        guide_button = copy(lang,"راهنما","Help & tour"),
-        language_href = admin_section_href(section,if lang.is_rtl() { UiLanguage::En } else { UiLanguage::Fa }),
-        language_label = if lang.is_rtl() { "English" } else { "فارسی" },
+        workspace_header = render_workspace_header(data, section, lang),
         logout_label = copy(lang,"خروج","Sign out"),
         admin_ad = crate::ads::render_slot("admin", lang),
         page_content = page_content,
@@ -231,7 +262,7 @@ pub fn render_admin_dashboard(
     render_layout(
         &data.public_payload.settings,
         lang,
-        t(lang, "admin_panel"),
+        &format!("{} · {}", admin_section_label(section, lang), data.settings.app_name),
         body,
         true,
     )
@@ -490,11 +521,17 @@ fn render_admin_checks_section(
                     )
                 };
                 let speed_test_button = if row.kind.eq_ignore_ascii_case("tunnel") {
+                    let definition = serde_json::from_str::<serde_json::Value>(&row.check_json).unwrap_or_default();
+                    let attr = |field: &str| html_escape(definition[field].as_str().unwrap_or_default());
                     format!(
                         r#"<button
       type="button"
       class="ghost ghost--diagnostics"
       data-open-tunnel-diagnostics="1"
+      data-speed-outer="{outer}"
+      data-speed-inner="{inner}"
+      data-speed-protocol="{protocol}"
+      data-speed-enabled="{enabled}"
       data-check-id="{check_id_raw}"
       data-check-label="{label_raw}"
       title="{speed_title}"
@@ -503,8 +540,12 @@ fn render_admin_checks_section(
                         check_id_raw = html_escape(&row.check_id),
                         label_raw = html_escape(&row.label),
                         speed_title = html_escape(copy(lang, "تست زنده‌ی پینگ و سرعت تونل", "Live tunnel ping and speed test")),
+                        outer = attr("outer_remote"),
+                        inner = attr("inner_probe"),
+                        protocol = attr("protocol"),
+                        enabled = row.enabled,
                         speed_icon = render_speedometer_icon(),
-                        speed_label = copy(lang,"عیب‌یابی","Diagnostics"),
+                        speed_label = copy(lang,"تست سرعت","Speed test"),
                     )
                 } else {
                     String::new()
@@ -558,7 +599,7 @@ fn render_admin_checks_section(
                     message = message,
                     endpoint = endpoint,
                     observed_at = html_escape(&observed_at),
-                    check_json = html_escape(&row.check_json),
+                    check_json = html_escape(&crate::app::redacted_editor_json(&row.check_json)),
                     label_raw = html_escape(&row.label),
                     enabled_raw = if row.enabled { "1" } else { "0" },
                     public_raw = if row.public_visible { "1" } else { "0" },
@@ -629,7 +670,10 @@ fn render_admin_checks_section(
             "",
             if tunnels { copy(lang,"تونل‌های شما و عیب‌یابی","Your tunnels & diagnostics") } else { copy(lang,"مانیتورهای شما","Your monitors") },
             "",
-            String::new(),
+            if tunnels {
+                format!(r#"<button type="button" class="ghost" data-open-tunnel-diagnostics="all">{} {}</button>"#,
+                    render_speedometer_icon(), copy(lang, "تست‌های سرعت", "Speed tests"))
+            } else { String::new() },
         ),
         monitor_label = if tunnels { copy(lang,"اتصال","Connection") } else { copy(lang,"مانیتور","Monitor") },
         status_label = t(lang, "status"),
@@ -638,7 +682,7 @@ fn render_admin_checks_section(
         actions_label = t(lang, "actions"),
         monitor_rows = monitor_rows,
         analytics_modal = render_admin_monitor_analytics_modal(lang),
-        tunnel_diagnostics_modal = render_admin_tunnel_diagnostics_modal(lang),
+        tunnel_diagnostics_modal = if tunnels { render_admin_tunnel_diagnostics_modal(lang) } else { String::new() },
     )
 }
 
@@ -881,8 +925,9 @@ fn render_admin_notifications_section(data: &AdminDashboardData, lang: UiLanguag
       <input type="hidden" name="return_to" value="{return_to}">
       <div class="form-grid">
         <div class="span-2">
-          <label>{bot_token}</label>
-          <input type="text" name="telegram_bot_token" value="{bot_token_value}" placeholder="123456789:AA...">
+          <label for="telegram-token">{bot_token}</label>
+          <input type="password" id="telegram-token" name="telegram_bot_token" autocomplete="new-password" placeholder="{token_placeholder}">
+          {clear_bot}
           <div class="field-hint">{bot_token_hint}</div>
         </div>
         <div>
@@ -909,8 +954,9 @@ fn render_admin_notifications_section(data: &AdminDashboardData, lang: UiLanguag
           <input type="text" name="telegram_socks5_username" value="{socks5_username_value}" placeholder="{optional_placeholder}">
         </div>
         <div>
-          <label>{socks5_password}</label>
-          <input type="password" name="telegram_socks5_password" value="{socks5_password_value}" placeholder="{optional_placeholder}">
+          <label for="telegram-proxy-password">{socks5_password}</label>
+          <input type="password" id="telegram-proxy-password" name="telegram_socks5_password" autocomplete="new-password" placeholder="{proxy_placeholder}">
+          {clear_proxy}
         </div>
       </div>
       <button type="submit">{save_button}</button>
@@ -936,11 +982,17 @@ fn render_admin_notifications_section(data: &AdminDashboardData, lang: UiLanguag
         ),
         return_to = html_escape(&return_to),
         bot_token = copy(lang, "توکن ربات تلگرام", "Telegram Bot Token"),
-        bot_token_value = html_escape(&data.settings.telegram_bot_token),
+        token_placeholder = if data.settings.telegram_bot_token.is_empty() {
+            copy(lang, "توکن جدید", "Enter bot token")
+        } else { copy(lang, "برای حفظ توکن خالی بگذارید", "Leave blank to keep the saved token") },
+        clear_bot = if data.settings.telegram_bot_token.is_empty() { String::new() } else {
+            format!(r#"<label class="choice-chip"><input type="checkbox" name="clear_telegram_bot_token" value="1"> {}</label>"#,
+                copy(lang, "حذف توکن ذخیره‌شده", "Remove saved bot token"))
+        },
         bot_token_hint = copy(
             lang,
-            "توکن کامل ربات را وارد کنید.",
-            "Enter the full bot token.",
+            "برای جایگزینی، توکن کامل ربات را وارد کنید.",
+            "Enter the full token to replace it.",
         ),
         admin_chat_id = copy(lang, "آیدی عددی ادمین‌های تلگرام", "Telegram Admin Numeric IDs"),
         admin_chat_id_value = html_escape(&data.settings.telegram_admin_chat_id),
@@ -968,7 +1020,13 @@ fn render_admin_notifications_section(data: &AdminDashboardData, lang: UiLanguag
         socks5_username = copy(lang, "نام کاربری SOCKS5", "SOCKS5 Username"),
         socks5_username_value = html_escape(&data.settings.telegram_socks5_username),
         socks5_password = copy(lang, "رمز عبور SOCKS5", "SOCKS5 Password"),
-        socks5_password_value = html_escape(&data.settings.telegram_socks5_password),
+        proxy_placeholder = if data.settings.telegram_socks5_password.is_empty() {
+            copy(lang, "اختیاری", "Optional")
+        } else { copy(lang, "برای حفظ رمز خالی بگذارید", "Leave blank to keep the saved password") },
+        clear_proxy = if data.settings.telegram_socks5_password.is_empty() { String::new() } else {
+            format!(r#"<label class="choice-chip"><input type="checkbox" name="clear_telegram_socks5_password" value="1"> {}</label>"#,
+                copy(lang, "حذف رمز ذخیره‌شده", "Remove saved proxy password"))
+        },
         optional_placeholder = copy(lang, "اختیاری", "optional"),
         save_button = t(lang, "save"),
         test_bot = copy(lang, "تست ربات", "Test Bot"),
@@ -992,7 +1050,11 @@ fn render_admin_backups_section(data: &AdminDashboardData, lang: UiLanguage) -> 
         data.backup_targets
             .iter()
             .map(|target| {
-                let endpoint = if target.protocol == "s3" {
+                let endpoint = if !crate::app::backup_destination_safe(&target.protocol,
+                    &target.endpoint, &target.s3_bucket, &target.s3_endpoint, &target.remote_path)
+                {
+                    copy(lang, "نشانی نامعتبر", "Review destination format").to_owned()
+                } else if target.protocol == "s3" {
                     format!(
                         "s3://{}{}{}",
                         target.s3_bucket,
@@ -1314,12 +1376,12 @@ fn render_admin_backups_section(data: &AdminDashboardData, lang: UiLanguage) -> 
     const jobTextarea = document.getElementById('backupJobSourcePaths');
     if (!rows || !pathInput || !targetTextarea) return;
     function escapeHtml(value) {{
-      return String(value ?? '').replace(/[&<>\"']/g, (character) => ({{'&':'&amp;','<':'&lt;','>':'&gt;','\"':'&quot;',\"'\":'&#39;'}}[character]));
+      return String(value ?? '').replace(/[&<>"']/g, (character) => ({{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}}[character]));
     }}
     function appendPath(path) {{
-      const current = targetTextarea.value.split('\\n').map((line) => line.trim()).filter(Boolean);
+      const current = targetTextarea.value.split('\n').map((line) => line.trim()).filter(Boolean);
       if (!current.includes(path)) current.push(path);
-      targetTextarea.value = current.join('\\n');
+      targetTextarea.value = current.join('\n');
       if (jobTextarea) jobTextarea.value = targetTextarea.value;
     }}
     function renderEntries(payload) {{
@@ -2646,113 +2708,26 @@ fn render_admin_monitor_analytics_modal(lang: UiLanguage) -> String {
 
 fn render_admin_tunnel_diagnostics_modal(lang: UiLanguage) -> String {
     format!(
-        r##"<div id="tunnelDiagnosticsModal" class="dialog-shell" hidden>
+        r#"<div id="tunnelDiagnosticsModal" class="dialog-shell" hidden>
   <div class="dialog-backdrop" data-close-tunnel-diagnostics="1"></div>
   <div class="dialog-card">
     <div class="dialog-header">
       <div>
         <h3 id="tunnelDiagTitle">{title}</h3>
-        <p class="muted" id="tunnelDiagSubtitle">{subtitle}</p>
+        <p class="muted">{note}</p>
       </div>
       <button type="button" class="ghost" data-close-tunnel-diagnostics="1">{close}</button>
     </div>
-    <div class="tunnel-diag-shell">
-      <div class="dialog-toolbar">
-        <div class="tunnel-diag-toolbar">
-          <div class="inline-alert inline-alert--soft">{note}</div>
-          <button type="button" id="tunnelDiagRun">{run_label}</button>
-        </div>
-      </div>
-      <div class="analytics-stat-grid tunnel-diag-meta" id="tunnelDiagMeta"></div>
-      <div class="tunnel-speed-grid">
-        <article class="tunnel-meter-card tunnel-meter-card--upload">
-          <div class="tunnel-meter-card__head">
-            <div>
-              <strong>{upload_title}</strong>
-              <div class="table-secondary">{native_test_label}</div>
-            </div>
-            <span class="pill pill--soft">{live_chip}</span>
-          </div>
-          <div class="tunnel-speedometer" id="tunnelDiagUploadGauge">
-            <div class="tunnel-speedometer__arc"></div>
-            <div class="tunnel-speedometer__needle"></div>
-            <div class="tunnel-speedometer__readout">
-              <strong id="tunnelDiagUploadText">-</strong>
-              <span>Mbps</span>
-            </div>
-          </div>
-          <details class="soft-details tunnel-diag-details">
-            <summary>{raw_output_label}</summary>
-            <pre class="code-block small" id="tunnelDiagUploadRaw">-</pre>
-          </details>
-        </article>
-        <article class="tunnel-meter-card tunnel-meter-card--download">
-          <div class="tunnel-meter-card__head">
-            <div>
-              <strong>{download_title}</strong>
-              <div class="table-secondary">{native_test_label}</div>
-            </div>
-            <span class="pill pill--soft">{live_chip}</span>
-          </div>
-          <div class="tunnel-speedometer" id="tunnelDiagDownloadGauge">
-            <div class="tunnel-speedometer__arc"></div>
-            <div class="tunnel-speedometer__needle"></div>
-            <div class="tunnel-speedometer__readout">
-              <strong id="tunnelDiagDownloadText">-</strong>
-              <span>Mbps</span>
-            </div>
-          </div>
-          <details class="soft-details tunnel-diag-details">
-            <summary>{raw_output_label}</summary>
-            <pre class="code-block small" id="tunnelDiagDownloadRaw">-</pre>
-          </details>
-        </article>
-        <article class="tunnel-meter-card tunnel-meter-card--ping">
-          <div class="tunnel-meter-card__head">
-            <div>
-              <strong>{ping_title}</strong>
-              <div class="table-secondary">{ping_hint}</div>
-            </div>
-            <span class="pill pill--soft">{ping_chip}</span>
-          </div>
-          <div class="tunnel-speedometer tunnel-speedometer--ping" id="tunnelDiagPingGauge">
-            <div class="tunnel-speedometer__arc"></div>
-            <div class="tunnel-speedometer__needle"></div>
-            <div class="tunnel-speedometer__readout">
-              <strong id="tunnelDiagPingText">-</strong>
-              <span>ms</span>
-            </div>
-          </div>
-          <details class="soft-details tunnel-diag-details">
-            <summary>{raw_output_label}</summary>
-            <pre class="code-block small" id="tunnelDiagPingRaw">-</pre>
-          </details>
-        </article>
-      </div>
-    </div>
+    <div class="speed-workspace"></div>
   </div>
-</div>"##,
-        native_test_label = copy(lang,"تست داخلی iMonitor","Native iMonitor test"),
-        title = copy(lang, "پینگ و سرعت تونل", "Tunnel Ping & Speed"),
-        subtitle = copy(
-            lang,
-            "این پنجره به‌صورت زنده ۴ پینگ ICMP و تست سرعت upload / download را روی inner probe همین تونل اجرا می‌کند.",
-            "This modal runs a live 4-packet ICMP probe and upload/download speed test against this tunnel's inner probe.",
-        ),
-        close = copy(lang, "بستن", "Close"),
-        run_label = copy(lang, "اجرای دوباره تست", "Run Test Again"),
-        live_chip = copy(lang, "زنده", "Live"),
+</div>"#,
+        title = copy(lang, "تست سرعت", "Speed tests"),
         note = copy(
             lang,
-            "تست داخلی، سرعت ارسال و دریافت از مسیر تونل را نشان می‌دهد. شنونده تست iMonitor باید در سرور مقابل فعال باشد؛ نصب ابزار جداگانه لازم نیست. تست برای مدت کوتاه پهنای باند تونل را مصرف می‌کند.",
-            "The built-in test measures upload and download through your tunnel, with live progress. Enable the iMonitor test listener on the peer; no external speed-test package is needed. A test briefly uses tunnel bandwidth.",
+            "تست داخلی iMonitor از پهنای باند استفاده می‌کند. در هر دو سمت کلید یکسان تنظیم کنید. نیازی به بستهٔ دیگری نیست.",
+            "Native iMonitor test · Set the same test key on both ends. Each run uses bandwidth and no external speed-test package is needed.",
         ),
-        ping_title = copy(lang, "میانگین پینگ", "Ping Average"),
-        ping_hint = copy(lang, "میانگین ۴ درخواست ICMP", "4 ICMP requests average"),
-        ping_chip = copy(lang, "۴ درخواست", "4 requests"),
-        upload_title = copy(lang, "سرعت Upload", "Upload Speed"),
-        download_title = copy(lang, "سرعت Download", "Download Speed"),
-        raw_output_label = copy(lang, "خروجی خام", "Raw Output"),
+        close = copy(lang, "بستن", "Close"),
     )
 }
 
@@ -2967,7 +2942,7 @@ fn render_result_status_chip(status: crate::types::CheckStatus, lang: UiLanguage
 
 pub fn render_public_page(payload: &PublicStatusPayload, lang: UiLanguage) -> String {
     let branding = &payload.settings;
-    let public_logo = render_logo(&branding.logo_url, &branding.title);
+    let public_logo = render_logo(&branding.logo_url, brand_title(branding, lang));
     let summary_tiles = render_public_summary_tiles(&payload.summary, lang);
     let (overall_class, overall_badge, overall_title) =
         public_overall_copy(&payload.summary, lang);
@@ -3126,8 +3101,8 @@ pub fn render_public_page(payload: &PublicStatusPayload, lang: UiLanguage) -> St
 {public_theme_script}
 "##,
         logo = public_logo,
-        title = html_escape(&branding.title),
-        subtitle = html_escape(&branding.subtitle),
+        title = html_escape(brand_title(branding, lang)),
+        subtitle = html_escape(brand_subtitle(branding, lang)),
         theme_toggle_label = html_escape(theme_toggle_label),
         overall_class = overall_class,
         overall_badge = overall_badge,
@@ -3150,7 +3125,7 @@ pub fn render_public_page(payload: &PublicStatusPayload, lang: UiLanguage) -> St
         public_theme_script = public_theme_script,
     );
 
-    render_layout(branding, lang, &branding.title, body, false)
+    render_layout(branding, lang, brand_title(branding, lang), body, false)
 }
 
 fn collect_public_monitor_folders(

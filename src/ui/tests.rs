@@ -26,9 +26,36 @@ mod tests {
         }).collect();
         let sample = SystemSample {observed_at_unix:1791500000,cpu_percent:12.4,ram_percent:37.2,swap_percent:0.0,disk_percent:22.0,rx_bps:4500000,tx_bps:2200000,load1:0.2,load5:0.15,load15:0.1,total_ram_bytes:8*1024*1024*1024,used_ram_bytes:3*1024*1024*1024,total_swap_bytes:0,used_swap_bytes:0,total_disk_bytes:100*1024*1024*1024,used_disk_bytes:22*1024*1024*1024};
         AdminDashboardData {
-            settings, admin_username:"admin".into(),current_release_version:"2.1.0".into(),latest_release_version:"1.2.2".into(),checks,monitor_folders:vec![],latest_results,latest_summary:summary.clone(),latest_system:Some(sample.clone()),
+            settings, admin_username:"admin".into(),current_release_version:env!("CARGO_PKG_VERSION").into(),latest_release_version:"1.2.2".into(),checks,monitor_folders:vec![],latest_results,latest_summary:summary.clone(),latest_system:Some(sample.clone()),
             public_payload:PublicStatusPayload {settings:branding,summary,latest_results:public_results,history:vec![HistoryPoint {observed_at_unix:1791500000,up_checks:1,degraded_checks:1,down_checks:0}],system_history:vec![sample]},
             traffic_watchers:vec![],speed_limits:vec![],tcp_conn_limit:TcpConnLimitPolicy::default(),backup_targets:vec![],backup_jobs:vec![],backup_job_links:vec![],backup_records:vec![],source_ip_rules:vec![crate::app_types::SourceIpRule{id:1,label:"IPv6 outbound service".into(),mode:"snat".into(),family:"ipv6".into(),protocol:"udp".into(),match_port:27015,interface_name:"eth0".into(),destination_ip:"2001:db8:2::/64".into(),source_ip:"2001:db8:1::10".into(),translate_ip:String::new(),enabled:true,last_status:"Pending apply".into(),created_at_unix:1791500000,updated_at_unix:1791500000}],port_forward_rules:vec![],recent_reports:vec![],socket_inventory:vec![],host_ip_inventory:vec![HostIpInventoryEntry{interface:"eth0".into(),address:"203.0.113.10".into(),family:"ipv4".into(),is_public:true}],server_health:None,warnings:vec![]
+        }
+    }
+
+    #[test]
+    fn login_localizes_only_default_branding() {
+        let mut brand = fixture().public_payload.settings;
+        let settings = AppSettings::default();
+        brand.title = settings.public_title;
+        brand.subtitle = settings.public_subtitle;
+        let english = render_admin_login(&brand, UiLanguage::En, None);
+        assert!(english.contains("Live service status and network health"));
+        assert!(!english.contains(&brand.subtitle));
+        assert!(render_admin_login(&brand, UiLanguage::Fa, None).contains(&brand.subtitle));
+        brand.subtitle = "Custom <title>".into();
+        assert!(render_admin_login(&brand, UiLanguage::En, None).contains("Custom &lt;title&gt;"));
+    }
+
+    #[test]
+    fn admin_sections_load_only_their_own_expensive_widgets() {
+        for (section, marker) in [
+            (AdminSection::Overview, "ov-alert-feed"),
+            (AdminSection::Api, "openapi.json"),
+            (AdminSection::Tunnels, "data-stored-keys"),
+        ] {
+            let js = render_admin_dashboard_script(UiLanguage::En, section);
+            assert!(js.contains(marker), "missing widget for {section:?}");
+            assert!(!js.contains("id=\"ov-alerts\" class=\"ov-feed\""));
         }
     }
 
@@ -103,7 +130,7 @@ mod tests {
     fn every_section_renders_in_both_languages_without_unresolved_asset_tokens() {
         let data=fixture();
         for lang in [UiLanguage::Fa,UiLanguage::En] {
-            for section in [AdminSection::Overview,AdminSection::Monitors,AdminSection::Tunnels,AdminSection::Guide,AdminSection::Folders,AdminSection::Notifications,AdminSection::Backups,AdminSection::Settings,AdminSection::NetworkControls,AdminSection::SourceIp,AdminSection::Forwarding,AdminSection::Sockets,AdminSection::ServerHealth] {
+            for section in [AdminSection::Overview,AdminSection::Api,AdminSection::Monitors,AdminSection::Tunnels,AdminSection::Guide,AdminSection::Folders,AdminSection::Notifications,AdminSection::Backups,AdminSection::Settings,AdminSection::NetworkControls,AdminSection::SourceIp,AdminSection::Forwarding,AdminSection::Sockets,AdminSection::ServerHealth] {
                 let html=render_admin_dashboard(&data,lang,None,"",section);
                 assert!(!html.contains("@@"),"Unresolved asset token in {:?}/{:?}",lang,section);
                 assert!(!html.contains("پلن سازمانی"));
@@ -133,7 +160,7 @@ mod tests {
         std::fs::create_dir_all(&output).unwrap();
         let data=fixture();
         for lang in [UiLanguage::Fa,UiLanguage::En] {
-            for section in [AdminSection::Overview,AdminSection::Monitors,AdminSection::Tunnels,AdminSection::Guide,AdminSection::Settings,AdminSection::NetworkControls,AdminSection::SourceIp] {
+            for section in [AdminSection::Overview,AdminSection::Api,AdminSection::Monitors,AdminSection::Tunnels,AdminSection::Guide,AdminSection::Settings,AdminSection::NetworkControls,AdminSection::SourceIp] {
                 let html=render_admin_dashboard(&data,lang,None,"",section);
                 std::fs::write(output.join(format!("{}-{}.html",admin_section_key(section),lang.as_str())),html).unwrap();
             }

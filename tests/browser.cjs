@@ -90,6 +90,7 @@ async function run() {
       console.log(label, JSON.stringify(report));
     };
     await visit('login');
+    if (!baseline) assert.equal(await page.locator('.auth-brand p').textContent(), 'Live service status and network health');
     await snap('login');
     await snap('login', 'mobile');
     await page.setViewportSize(sizes.desktop);

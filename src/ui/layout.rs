@@ -11,8 +11,11 @@ fn render_layout(
     let viewport_content = "width=device-width, initial-scale=1";
     let favicon = asset_href(&branding.favicon_url, "favicon").or_else(|| Some("/assets/imonitor-mark.svg".to_string()));
     let public_theme = derive_public_theme_palette(branding);
-    let base_glow_primary = rgba_from_hex(&branding.primary_color, 0.15);
-    let base_glow_secondary = rgba_from_hex(&branding.secondary_color, 0.10);
+    let touch_icon = if branding.favicon_url.trim().is_empty() {
+        r#"<link rel="apple-touch-icon" href="/assets/apple-touch-icon.png">"#
+    } else {
+        ""
+    };
     format!(
         r#"<!DOCTYPE html>
 <html lang="{lang}" dir="{direction}">
@@ -21,12 +24,16 @@ fn render_layout(
   <meta name="viewport" content="{viewport_content}">
   <title>{title}</title>
   {favicon}
+  {touch_icon}
   <link rel="preload" href="{font_preload}" as="font" type="font/ttf" crossorigin>
   <style>{base_css}
-{glass_css}</style>
+{components_css}
+{shell_css}</style>
 </head>
 <body class="{theme_class} {page_class}">
+  {restore_preferences}
   <main class="frame">{body}</main>
+  {shell_script}
 </body>
 </html>"#,
         base_css = render_template(include_str!("base.css"), &[
@@ -53,15 +60,23 @@ fn render_layout(
             ("public_light_text", (public_theme.light_text).to_string()),
             ("public_light_text_soft", (public_theme.light_text_soft).to_string()),
             ("public_light_shadow", (public_theme.light_shadow).to_string()),
-            ("base_glow_primary", (base_glow_primary).to_string()),
-            ("base_glow_secondary", (base_glow_secondary).to_string()),
             ("width", (if admin { "1540px" } else { "1220px" }).to_string()),
-            ("public_dark_glow_primary", (public_theme.dark_glow_primary).to_string()),
-            ("public_dark_glow_secondary", (public_theme.dark_glow_secondary).to_string()),
-            ("public_light_glow_primary", (public_theme.light_glow_primary).to_string()),
-            ("public_light_glow_secondary", (public_theme.light_glow_secondary).to_string()),
         ]),
-        glass_css = include_str!("glass.css"),
+        components_css = include_str!("components.css"),
+        shell_css = include_str!("shell.css"),
+        restore_preferences = if admin {
+            r#"<script>
+try {
+  const theme = localStorage.getItem('imonitor:admin-theme');
+  if (theme === 'light' || theme === 'dark') {
+    document.body.classList.remove('dark', 'light');
+    document.body.classList.add(theme);
+  }
+  if (localStorage.getItem('imonitor:compact-nav') === '1') document.body.classList.add('compact-nav');
+} catch (_) { /* Preferences are optional. */ }
+</script>"#
+        } else { "" },
+        shell_script = if admin { concat!("<script>", include_str!("shell.js"), "</script>") } else { "" },
         font_preload = if lang.is_rtl() { "/assets/fonts/vazirmatn.ttf" } else { "/assets/fonts/ibm-plex-sans.ttf" },
         lang = lang.as_str(),
         direction = direction,
@@ -94,8 +109,6 @@ struct PublicThemePalette {
     dark_text: String,
     dark_text_soft: String,
     dark_shadow: String,
-    dark_glow_primary: String,
-    dark_glow_secondary: String,
     light_bg: String,
     light_elevated: String,
     light_panel: String,
@@ -106,8 +119,6 @@ struct PublicThemePalette {
     light_text: String,
     light_text_soft: String,
     light_shadow: String,
-    light_glow_primary: String,
-    light_glow_secondary: String,
 }
 
 fn derive_public_theme_palette(branding: &PublicBranding) -> PublicThemePalette {
@@ -115,11 +126,6 @@ fn derive_public_theme_palette(branding: &PublicBranding) -> PublicThemePalette 
         r: 34,
         g: 197,
         b: 94,
-    });
-    let secondary = parse_hex_color(&branding.secondary_color).unwrap_or(RgbColor {
-        r: 22,
-        g: 163,
-        b: 74,
     });
     let background = parse_hex_color(&branding.background_color).unwrap_or(RgbColor {
         r: 6,
@@ -158,8 +164,6 @@ fn derive_public_theme_palette(branding: &PublicBranding) -> PublicThemePalette 
         dark_text: rgb_to_hex(dark_text),
         dark_text_soft: rgb_to_hex(dark_text_soft),
         dark_shadow: format!("0 24px 56px {}", rgba_string(black, 0.30)),
-        dark_glow_primary: rgba_string(primary, 0.20),
-        dark_glow_secondary: rgba_string(secondary, 0.14),
         light_bg: rgb_to_hex(light_bg),
         light_elevated: rgba_string(white, 0.96),
         light_panel: rgba_string(light_panel, 0.98),
@@ -170,14 +174,12 @@ fn derive_public_theme_palette(branding: &PublicBranding) -> PublicThemePalette 
         light_text: rgb_to_hex(light_text),
         light_text_soft: rgb_to_hex(light_text_soft),
         light_shadow: format!("0 18px 42px {}", rgba_string(black, 0.08)),
-        light_glow_primary: rgba_string(primary, 0.11),
-        light_glow_secondary: rgba_string(secondary, 0.08),
     }
 }
 
 fn parse_hex_color(value: &str) -> Option<RgbColor> {
     let trimmed = value.trim().trim_start_matches('#');
-    if trimmed.len() != 6 {
+    if trimmed.len() != 6 || !trimmed.is_ascii() {
         return None;
     }
 
@@ -210,10 +212,3 @@ fn rgba_string(color: RgbColor, alpha: f64) -> String {
         alpha.clamp(0.0, 1.0)
     )
 }
-
-fn rgba_from_hex(value: &str, alpha: f64) -> String {
-    parse_hex_color(value)
-        .map(|color| rgba_string(color, alpha))
-        .unwrap_or_else(|| format!("rgba(34, 197, 94, {:.3})", alpha.clamp(0.0, 1.0)))
-}
-

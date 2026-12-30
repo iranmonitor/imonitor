@@ -1,4 +1,4 @@
-fn render_admin_dashboard_script(lang: UiLanguage) -> String {
+fn render_admin_dashboard_script(lang: UiLanguage, section: AdminSection) -> String {
     let fetch_failed = copy(lang, "به‌روزرسانی زنده متریک‌ها با خطا روبه‌رو شد.", "Live metric refresh failed.");
     let builder_create = copy(lang, "ساخت مانیتور جدید", "Create a New Monitor");
     let builder_edit_prefix = copy(lang, "در حال ویرایش", "Editing");
@@ -13,7 +13,18 @@ fn render_admin_dashboard_script(lang: UiLanguage) -> String {
     let branding_upload_too_large = copy(lang, "فایل تصویر باید حداکثر 8 مگابایت باشد.", "Please choose an image up to 8 MB.");
     let branding_upload_decode_error = copy(lang, "مرورگر نتوانست فایل انتخاب‌شده را بخواند.", "The selected file could not be read by the browser.");
     let branding_upload_canvas_error = copy(lang, "مرورگر این فایل را برای تبدیل آماده نکرد.", "The browser could not prepare this image for upload.");
-    format!("<script>{}</script><script>{}</script>",
+    let tunnels = section == AdminSection::Tunnels;
+    let overview = section == AdminSection::Overview;
+    let api = section == AdminSection::Api;
+    let asset = |enabled: bool, value: &'static str| if enabled { value } else { "" };
+    format!(concat!(
+        "<style>{}\n{}\n{}\n{}\n{}</style>",
+        "<script>{}</script><script>{}</script><script>{}</script>",
+        "<script>{}</script><script>{}</script><script>{}</script>",
+        "<script>{}</script><script>{}</script>"),
+        asset(tunnels, include_str!("wizard.css")), asset(overview, include_str!("overview.css")),
+        include_str!("tables.css"), asset(tunnels, include_str!("speed.css")), asset(api, include_str!("api-docs.css")),
+        include_str!("realtime.js"),
         render_template(include_str!("admin.js"), &[
         ("builder_create", html_escape(builder_create)),
         ("branding_upload_decode_error", html_escape(branding_upload_decode_error)),
@@ -29,7 +40,9 @@ fn render_admin_dashboard_script(lang: UiLanguage) -> String {
         ("analytics_error", html_escape(analytics_error)),
         ("branding_upload_failed", html_escape(branding_upload_failed)),
         ("fetch_failed", html_escape(fetch_failed)),
-        ]), include_str!("workspace.js"))
+        ]), include_str!("workspace.js"),
+        asset(tunnels, include_str!("wizard.js")), include_str!("tables.js"),
+        asset(overview, include_str!("overview.js")), asset(tunnels, include_str!("speed.js")), asset(api, include_str!("api-docs.js")))
 }
 
 
