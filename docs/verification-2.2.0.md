@@ -85,6 +85,37 @@ not prevent the checks from succeeding. This verifies the generated service
 and persistence. A full distribution installation and load test remain
 separate release gates.
 
+## TLS reverse proxy verification
+
+The optimized node ran on `127.0.0.1:6060` behind Nginx 1.28.3-r12 on
+`127.0.0.1:8443`. The disposable x86-64 QEMU guest used Linux
+6.12.123-0-virt, 420 MiB, two virtual CPUs, Python 3.12.16 and OpenSSL
+3.5.10. Nginx, PCRE2 and OpenSSL came from the signed Alpine 3.22 main
+index. There was no virtual NIC, disk or host share. The test generated a
+temporary certificate and synthetic administrator in guest memory.
+
+To reproduce the test in an isolated guest, map `panel.example.test` to
+loopback. Configure an HTTPS listener with a temporary certificate whose DNS
+SAN matches that name. Proxy the panel to the node, forwarding the original
+Host with port and `X-Forwarded-Proto https`. Use the exact `/api/v1/events`
+location in the [WebSocket guide](realtime.md). Validate with `nginx -t`.
+Trust the fixture certificate only in the test client and retain hostname
+verification. Verify that another DNS name fails. Log in using
+`POST /api/v1/auth/login` and confirm that `GET /api/v1/auth/me` accepts
+the returned bearer.
+
+The TLS 1.3 WebSocket upgrade returned 401 without authentication, 403 with a
+bearer and foreign Origin, then 101 with a valid bearer and the matching
+`https://panel.example.test:8443` Origin. The client verified the handshake,
+subscribed to `system`, received a numeric CPU sample, sent a ping and
+received the matching pong. It observed the server's own ping and heartbeat,
+sent a pong and closed the connection. After logout an identity request
+returned 401.
+
+This covers a single local TLS terminator and a bearer-authenticated client.
+Rehearse certificate renewal, browser session behavior through the deployed
+proxy chain, idle timeouts and load separately.
+
 ## ESP release requirement
 
 The [watchdog procedure](esp-watchdog.md) and [fixture](../tests/fixtures/esp-README.md)
