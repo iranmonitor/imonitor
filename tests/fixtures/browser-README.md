@@ -47,3 +47,16 @@ WebSocket subscription, interactive documentation, navigation, both themes,
 English and Persian, the backup picker and page width at three viewport sizes.
 No backup job is submitted. This is an isolated path test and does not measure
 WAN capacity.
+
+## Live protocol verification
+
+With the guest above still online and its listeners active, run this command.
+
+```sh
+IMONITOR_ACCEPT_DISPOSABLE=1 IMONITOR_BROWSER_GRE=1 \
+  node tests/realtime-live.cjs /private/test-password
+```
+
+It verifies unauthorized and cross-origin rejection, checks subscriptions,
+ping and pong, unsubscribe, active and completed job events, topic scope
+denial and token revocation. Keep credentials outside the checkout.

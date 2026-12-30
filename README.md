@@ -15,7 +15,7 @@ Explore our projects and services at <a href="https://iranmonitor.net">iranmonit
 
 # iMonitor 2.2.0
 
-**Release candidate.** This branch contains the 2.2.0 upgrade. Use a disposable Linux environment for evaluation until matching release assets and deployment checks are approved.
+**[Release candidate](RELEASE-2.2.0.md).** This branch contains the 2.2.0 upgrade. Use a disposable Linux environment for evaluation until matching release assets and deployment checks are approved.
 
 Monitor service availability, inspect host resources and manage point-to-point tunnels from one node. The English and Persian panel supports right-to-left layouts, light and dark themes, keyboard search, a collapsible sidebar and the new [iMonitor identity](docs/brand.md). Existing custom branding remains available.
 
@@ -32,7 +32,7 @@ Read the [installer and rollback guide](docs/installer-upgrade.md) before changi
 1. Rehearse on a disposable copy. Back up the database, full runtime (including `monitor_state.json`), existing executables, helper files, service unit and overrides. Securely copy external peer credentials under `/etc/imonitor/peers` separately.
 2. **Before upgrading outgoing SSH tunnels**, verify each server host key through an independent trusted channel and install it in the service account’s trusted hosts. [SSH and WireGuard upgrade checks](docs/tunnel-profiles.md#ssh-and-wireguard-upgrade-checks) describe the accepted formats. Unknown and changed SSH keys stop setup.
 3. Review the active service name, dependencies and listener. The installer supports 2.1.0, packaged 1.2.2 and the original `iranmonitor-node` layout. Schedule downtime for backup and restart. Stop duplicate instances before proceeding.
-4. After publication, follow the [version-pinned download and manifest verification steps](docs/installer-upgrade.md#run-the-installer). Use the matching `v2.2.0` installer. Select optional packages with `IMONITOR_PROTOCOLS` as described in that guide.
+4. For a private rehearsal, use the [pinned candidate archive](docs/installer-upgrade.md#rehearse-a-pinned-local-release). After publication, follow the [version-pinned download and manifest verification steps](docs/installer-upgrade.md#run-the-installer). Use the matching `v2.2.0` installer. Select optional packages with `IMONITOR_PROTOCOLS` as described in that guide.
 5. Verify sign-in, saved checks, ESP management choices, history and application traffic in both directions before retiring the backup. Existing installs retain their paths, listener, service settings and accounts. For rollback, restore the paired backup of the runtime, database and executables together.
 
 A fresh packaged installation uses these defaults.

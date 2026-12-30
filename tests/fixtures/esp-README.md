@@ -93,3 +93,8 @@ persisting across reboot, a production network manager, IPv6 XFRM, notification
 delivery or a WAN. The test executable and script SHA-256 digests were
 `464b3254761591e89b80a5131973034e7e951b499d170028140b615cf71ac173` and
 `ebe1cd9ae730047db244d4f60c8ecca979aaab3f59aaaae8a483d71b8a8aaa2c`.
+
+The [final two-boot rerun](../../docs/verification-2.2.0.md#esp-release-requirement)
+includes the IPv6 address inventory correction, 413 additional control probes
+and updated session comparisons. A separate [OpenRC fixture](../openrc-reboot.sh)
+exercises service persistence with a real private ext4 guest disk.
