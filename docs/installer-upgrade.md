@@ -1,14 +1,11 @@
 # Installing and upgrading iMonitor 2.2.0
 
-This is the candidate installer. **Wait for an approved release with matching
-assets and verified Linux test results before using it on a live node.**
-GitHub’s `latest` URL can still refer to 2.1.0. An installer from a different
-tag cannot be used to upgrade to this version.
+Use the [v2.2.0 installer and assets](https://github.com/iranmonitor/imonitor/releases/tag/v2.2.0) together. The final SHA-256 digest of `sha256sums.txt` is `2ec1fb17bdafb0e5e683df38ceb7be9ddd4bebd5fb0b33ead8df254144d346d9`. Confirm this pin through a trusted channel before running the installer as root. The historic test manifest in the verification report covers a different set of filenames.
 
 ## Preflight
 
 The installer targets x86-64 GNU/Linux with glibc 2.31 or later and systemd
-or OpenRC. The private candidate contains static musl binaries. Its installer
+or OpenRC. The release contains static musl binaries. Its installer
 still checks the host distribution. ARM and Alpine require a separate build
 and installation procedure. Allow downtime for
 the backup and restart. First rehearse on a disposable copy. Save an independent
@@ -68,23 +65,20 @@ any required SSH server separately without interrupting administrative access.
 
 ## Rehearse a pinned local release
 
-The private Linux candidate uses static x86-64 musl binaries and a separately
-built XDP object. The standard installer keeps its GNU/Linux distribution
-checks. For these instructions use a disposable x86-64 glibc host running
-systemd or OpenRC. The local option replaces the release downloads only.
-Normal package installation on a fresh machine can still need network access.
-
-Obtain the SHA-256 digest of the candidate manifest independently of the ZIP.
-Transfer the candidate archive to a private directory on the test host. Use
-an account trusted to perform the installation. Verify the installer **before**
-executing it as root.
+Use a disposable x86-64 glibc host running systemd or OpenRC. Download all seven assets into a private directory. For offline release staging, transfer the complete directory and verify it again on the test host. Fresh package installation can still need network access.
 
 ```bash
 set -euo pipefail
 umask 077
 stage=$(mktemp -d)
-unzip -q iMonitor-2.2.0-linux-amd64-candidate.zip -d "$stage"
-cd "$stage/imonitor-2.2.0"
+cd "$stage"
+base=https://github.com/iranmonitor/imonitor/releases/download/v2.2.0
+files=(install.sh sha256sums.txt latest-version.txt
+       imonitor-v2.2.0-linux-amd64.zip imonitor-linux-amd64.zip
+       imonitor-bpf-v2.2.0-amd64.zip imonitor-bpf-amd64.zip)
+for file in "${files[@]}"; do
+  curl -q -fsSL --proto '=https' --proto-redir '=https' "$base/$file" -o "$file"
+done
 read -r -p 'Trusted SHA-256 of sha256sums.txt > ' digest
 [[ $digest =~ ^[0-9a-fA-F]{64}$ ]]
 printf '%s  sha256sums.txt\n' "$digest" | sha256sum -c -
@@ -95,12 +89,12 @@ sudo env IMONITOR_LOCAL_RELEASE_DIR="$PWD" IMONITOR_MANIFEST_SHA256="$digest" ba
 Local staging rejects missing or symlinked assets and requires a pinned
 manifest. Copy nothing into an active installation manually. Verify the
 service, authentication, counters and history as described below. Keep the
-backup and the previous release together. For a live rollout wait for
-approval of the exact tested build on the target distribution.
+backup and the previous release together. Before a live rollout, verify the exact
+build on the target distribution.
 
 ## Run the installer
 
-After publication, download the matching release into a fresh directory.
+Download the matching release into a fresh directory.
 Verify the SHA-256 of `sha256sums.txt` through a trusted independent channel.
 The following commands prompt for that digest. Checksums from a single
 download location detect corruption but cannot authenticate the publisher.

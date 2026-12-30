@@ -1,10 +1,8 @@
-# iMonitor 2.2.0 release candidate
+# iMonitor 2.2.0
 
-This development branch starts at main revision `5f39fe2`, incorporates the
-existing ESP watchdog work and retains the 2.1 data model, English and Persian
-interfaces and source-available license. It is a private candidate for a
-disposable rehearsal. No release has been published and no production node
-was changed.
+This release includes the ESP watchdog and retains the 2.1 data model, English and Persian interfaces and source-available license. The Linux x86-64 packages match the independently rebuilt node and helper binaries from `edc9459`.
+
+[Download the release](https://github.com/iranmonitor/imonitor/releases/tag/v2.2.0) and check the [installation and rollback instructions](docs/installer-upgrade.md). The SHA-256 digest of the final `sha256sums.txt` is `2ec1fb17bdafb0e5e683df38ceb7be9ddd4bebd5fb0b33ead8df254144d346d9`. This manifest includes the versioned archives and their aliases.
 
 ## What changed
 
@@ -47,7 +45,7 @@ daemon. The tested fastd package came from Alpine testing.
 
 Follow [the installation, verification and rollback procedure](docs/installer-upgrade.md).
 Use the version-pinned local option on a disposable copy with the trusted
-manifest digest. The GitHub latest installer can point to an older release.
+manifest digest. Use the matching v2.2.0 installer.
 Keep offline copies of the original runtime, database, external credentials,
 service configuration, helper files and binaries. Existing installations skip
 initialization. Restore the complete backup set when rolling back.
@@ -65,14 +63,15 @@ initialization. Restore the complete backup set when rolling back.
    counters and application traffic in both directions. Configure WebSocket
    proxy headers and renew any expired delegated credentials.
 
-## Validation and release gates
+## Validation and known limitations
 
 See [verification results](docs/verification-2.2.0.md), [transport measurements](docs/transport-validation-2.2.0.md),
 [tagged 2.1.0 comparison](docs/transport-comparison-2.2.0.md),
 [ESP fault injection](tests/fixtures/esp-README.md), [history benchmarks](docs/history-benchmark.md)
 and [browser reproduction](tests/fixtures/browser-README.md). Local emulation
-does not establish WAN performance. Keep this release gated on target-host
-testing, production packaging review and a realistic load and recovery test.
+does not establish WAN performance. Rehearse on the target distribution and test
+recovery under realistic load before rolling out across a fleet.
+
 Four-lane ICMP failed at the speed stage in the combined comparison and
 passed a separate retry. Keep this legacy carrier out of production until
 that intermittent failure and local credential exposure are addressed.

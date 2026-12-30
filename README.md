@@ -15,11 +15,11 @@ Explore our projects and services at <a href="https://iranmonitor.net">iranmonit
 
 # iMonitor 2.2.0
 
-**[Release candidate](RELEASE-2.2.0.md).** This branch contains the 2.2.0 upgrade. Use a disposable Linux environment for evaluation until matching release assets and deployment checks are approved.
+**[Download v2.2.0](https://github.com/iranmonitor/imonitor/releases/tag/v2.2.0)** · [Release notes and known limitations](RELEASE-2.2.0.md) · [Verification](docs/verification-2.2.0.md)
 
 Monitor service availability, inspect host resources and manage point-to-point tunnels from one node. The English and Persian panel supports right-to-left layouts, light and dark themes, keyboard search, a collapsible sidebar and the new [iMonitor identity](docs/brand.md). Existing custom branding remains available.
 
-The candidate adds a five-step [tunnel wizard](docs/tunnel-wizard.md), five [encrypted Linux overlays](docs/overlay-acceptance.md), [ESP recovery safeguards](docs/esp-watchdog.md), [authenticated live updates](docs/realtime.md) and a [versioned API](docs/api.md). Each node manages its own end of a tunnel. Registering a peer for monitoring does not install a remote agent or grant administrative access to it.
+Version 2.2.0 adds a five-step [tunnel wizard](docs/tunnel-wizard.md), five [encrypted Linux overlays](docs/overlay-acceptance.md), [ESP recovery safeguards](docs/esp-watchdog.md), [authenticated live updates](docs/realtime.md) and a [versioned API](docs/api.md). Each node manages its own end of a tunnel. Registering a peer for monitoring does not install a remote agent or grant administrative access to it.
 
 All application features are free for personal and commercial use, without activation keys, paid tiers, or a monitor-count license limit. The official source is available for inspection and unmodified builds. Modification and redistribution require permission under the [use license](LICENSE).
 
@@ -27,13 +27,15 @@ All application features are free for personal and commercial use, without activ
 
 ## Install or upgrade
 
-Read the [installer and rollback guide](docs/installer-upgrade.md) before changing a node. The installer targets **x86-64 GNU/Linux with glibc 2.31 or later**, using systemd or OpenRC. The private candidate uses static musl binaries and retains these host checks. ARM and Alpine require a separate build and installation procedure. For a disposable evaluation of this branch, [build from source](#build-and-run-from-source). GitHub’s `latest` URL may still install a previous version.
+Read the [installer and rollback guide](docs/installer-upgrade.md) before changing a node. The installer targets **x86-64 GNU/Linux with glibc 2.31 or later**, using systemd or OpenRC. The release uses static musl binaries and retains these host checks. ARM and Alpine require a separate build and installation procedure. You can also [build from source](#build-and-run-from-source).
 
 1. Rehearse on a disposable copy. Back up the database, full runtime (including `monitor_state.json`), existing executables, helper files, service unit and overrides. Back up external peer and telemetry credentials in `/etc/imonitor/peers` and `/etc/imonitor/agents` separately.
 2. **Before upgrading outgoing SSH tunnels**, verify each server host key through an independent trusted channel and install it in `/etc/ssh/ssh_known_hosts` or the service’s configured trust file. [SSH and WireGuard upgrade checks](docs/tunnel-profiles.md#ssh-and-wireguard-upgrade-checks) describe the accepted formats. Unknown and changed SSH keys stop setup.
 3. Review the active service name, dependencies and listener. The installer supports 2.1.0, packaged 1.2.2 and the original `iranmonitor-node` layout. Schedule downtime for backup and restart. Stop duplicate instances before proceeding.
-4. For a private rehearsal, use the [pinned candidate archive](docs/installer-upgrade.md#rehearse-a-pinned-local-release). After publication, follow the [version-pinned download and manifest verification steps](docs/installer-upgrade.md#run-the-installer). Use the matching `v2.2.0` installer. Select optional packages with `IMONITOR_PROTOCOLS` as described in that guide.
+4. [Rehearse the pinned local release](docs/installer-upgrade.md#rehearse-a-pinned-local-release), then follow the [version-pinned download and manifest verification steps](docs/installer-upgrade.md#run-the-installer). Use the matching `v2.2.0` installer. Select optional packages with `IMONITOR_PROTOCOLS` as described in that guide.
 5. Verify sign-in, saved checks, ESP management choices, history and application traffic in both directions before retiring the backup. Existing installs retain their paths, listener, service settings and accounts. For rollback, restore the paired backup of the runtime, database and executables together.
+
+**Known limitation.** Keep the legacy four-lane ICMP carrier out of production. Its speed test failed intermittently and its helper exposes a credential to local process inspection. See the [comparison and retest](docs/transport-comparison-2.2.0.md#four-lane-icmp-retest).
 
 A fresh packaged installation uses these defaults.
 
